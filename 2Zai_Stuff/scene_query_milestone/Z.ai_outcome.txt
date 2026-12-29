@@ -1,0 +1,45 @@
+Result
+
+The most important missing behavior was that runtime_query collapsed 002BF168 into one pass: no object-frame transform, no limit hand-off between candidates, no publication stage, no budget, and it scanned the whole record pool (free and parked records included) rather than list membership. The final result also came from a private found flag instead of the published output word.
+
+I translated the 002BF168 loop as scene_query in native/geometry.c, keeping candidate enumeration, acceptance, nearest selection (the out+1C limit reloaded per candidate at 002BF508), publication, and the final out+00 != 0 result separate. runtime_query now feeds it: a list-membership walk (cycle-bounded) plus the existing sphere test moved into the object frame. Unresolved services are required host hooks that fail closed.
+
+Recovered from the listings (details in SCENE_QUERY.md):
+
+    Structures: segment {+00 word, +04 start, +10 end}, output {+00 published word, +1C limit}, object +04 → +0C = receiver, rows at +10/+1C/+28, position +34, result area +04/+10/+1C/+20/+28.
+    Call order: snap end → 002B82D8 clears +78/+62/+44/+18 → out+00=0, out+1C=2.0 → slot +110 → 002BD528 → per list 002B8118 & t2, 002B80B0, 002B8180 → slot +58 with f12=out+1C → on nonzero 00472A70(out, result, object), slot +10C, loop continues → 004728C0 if published → slot +0B8 → return sltu zero, out[00] (002BF5B0/5BC).
+    Rejection: slot +58 returns zero; inside the receiver, a null leaf (002ACB78 → 002ACC48) or a zero from 002B1760 (002ACBB4 → 002ACBC0) returns 0; a face with limit < t is rejected.
+
+One inference is flagged: publication writing the accepted fraction to out+1C is not in the supplied listings (no 00472A70 body). It lives only in scene_publish; the query itself just reloads out+1C as the original does.
+Changed files
+
+    native/geometry.c — added scene_query, scene_publish
+    native/update.h — added SceneCandidate, SceneQueryHooks, declarations
+    native/runtime.c — runtime_query rewritten onto scene_query (signature and −1/0/1 unchanged)
+    tools/scene_query_test.c, tools/check_scene_query.py, tools/validate_scene_query.ps1 — new
+    tools/validate_query.ps1 — added native/geometry.c to the sources
+
+Expected validation commands
+
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\validate_scene_query.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\validate_query.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\validate_native.ps1
+
+check_scene_query.py defaults to analysis/query.txt; pass another path as its first argument if the listing lives elsewhere.
+What I ran here (gcc 14, host only — Zig 0.14.1 and Android ARM64 were not available)
+
+    geometry.c, runtime.c and the fixture compile with -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off.
+    Fixture: 27/27 checks pass (hit, miss, nearest of three both orders, rejection, list mask, invalid targets with zero stores, malformed data, cycle, budget before/after publication, three publication failures, object frame, end snap, state clears).
+    Differential: 61 scenarios (7 fixed + boundary cases + 48 seeded) match a Python interpreter of the real 002BF168 words, bit-exact on every candidate's object-frame segment, limits, notifications and result. Mutants (no snap, swapped row terms, limit not reloaded) are detected.
+    A local runtime smoke harness (with a reconstructed runtime.h, stubs for the unsupplied update.c/simulation.c, and stubbed image table words) showed: misses → 0, exact-center hit → 1 and the item disabled, nearest of two spheres chosen via the limit, hit without an impact hook fails the tick, cyclic list → −1.
+
+Please treat these as my local runs, not as your validation.
+Unresolved behavior
+
+    runtime.h is not in the archive, so runtime.c was only compile-checked against a reconstruction; update.c, simulation.c, query_test.c and update_test.c were also unavailable, so existing suites were not run. The query now charges the shared traversal budget (one unit per enumerate call), which could change a test that sets a small budget deliberately.
+    002ACA90's traversal (002B1760, 002B1D88, 002ACA48, 001A2720), the 002BD528 broadphase, 00472A70, 004728C0, 00468B18 (not supplied) and manager slots +110/+10C/+0B8 remain hooks. The runtime stubs for +110/+10C/+0B8/004728C0 return success; a hit still fails closed at the null impact hook.
+    The +10C list/index labels and the "no shape" rejection are proxy choices, not recovered semantics.
+
+Files are in scene_query_milestone.zip; the engine changes are also in 
+scene_query.diff, with notes in 
+SCENE_QUERY.md.

@@ -1,0 +1,66 @@
+Continue the Red Dead Revolver native Android ARM64 collision recovery using the
+local files in this bundle. Do not commit, push, reset or discard unrelated
+work.
+
+Read first:
+- CHECKPOINT.md
+- NATIVE_UPDATE.md
+- native/vector.c
+- native/geometry.c
+- native/update.h
+- analysis/scene-helper-14d6e0.txt
+- analysis/scene-helper-14d6e0-decoded.txt
+- analysis/scene-candidate-2aca90.txt
+- analysis/scene-candidate-accept.txt
+- tools/vector_test.c
+- tools/check_vector.py
+
+Current verified state:
+- `0014D6E0` is implemented as `geometry_vector_triangle` in
+  `native/vector.c`.
+- `0014D8C0` is implemented as `geometry_vector_quad`.
+- 1,500 local-ISO-derived EE-reference cases pass on Windows and emulated
+  ARM64.
+- The existing `001A2720` face selector matches its 14 isolated MIPS selector
+  cases and now has a checked vector-backed convenience boundary.
+- The listing proves `+10/+12/+14` load the first B/E/F triangle and `+16`
+  supplies G for the conditional retry. The asymmetric adapter fixture passes
+  on Windows and emulated ARM64.
+- Scene-query orchestration, publication, lifecycle, owner management,
+  scheduler work and deterministic replay must be preserved.
+- Runtime collision still uses a sphere proxy.
+
+Next milestone: continue bounded recovery of `002ACA90` traversal and the
+`002BD528` broadphase callback/category contract, without guessing.
+
+Tasks:
+1. Read `analysis/scene-candidate-2aca90-contract.md` and verify every
+   `002ACA90` claim against the local listing. Recover only the outside-box
+   scratch layout and the node scan if local evidence proves them.
+2. Audit `002BD528` category ordering, predicate short-circuiting and the
+   quantized callback argument against paused local traces. Do not expose
+   unresolved guest callbacks as native behavior.
+3. If adding a host-only fixture, keep enumeration, acceptance, nearest
+   selection, publication and final result separate.
+4. Preserve query semantics: `-1` error, `0` miss, `1` hit. Fail closed on
+   malformed pointers, invalid floats, invalid indices, exhausted budgets and
+   unknown return codes.
+5. Do not modify impact, damage, effects or gameplay
+   behavior in this task.
+6. Do not replace the proven vector implementation with a hand-waved
+   alternative. Do not overwrite unrelated local changes.
+
+Run relevant validation:
+- `tools/validate_vector.ps1`
+- `tools/validate_geometry.ps1`
+- `tools/validate_native.ps1`
+- `tools/validate_runtime.ps1`
+- `py -3 -B analysis/test_pcsx2_scene.py -v`
+
+Report:
+- files changed;
+- exact local ISO evidence used;
+- confirmed index/register mapping;
+- fixture cases that distinguish the mapping;
+- validation results;
+- any remaining collision gaps.

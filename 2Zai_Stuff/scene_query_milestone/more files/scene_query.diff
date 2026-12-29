@@ -1,0 +1,1245 @@
+diff -ruN a/native/geometry.c b/native/geometry.c
+--- a/native/geometry.c	2026-12-29 02:31:10.349469049 +0800
++++ b/native/geometry.c	2026-12-29 02:31:44.183477843 +0800
+@@ -77,3 +77,118 @@
+     *out = result;
+     return 1;
+ }
++
++/* ---- 002BF168 ---------------------------------------------------------- */
++
++#define SQ_READ(p, n, var) do { if (!bus->load(bus->state,(p),(n),&(var))) return -1; } while (0)
++#define SQ_FLOAT(p, var) do { Scalar s_; \
++    if (!bus->load(bus->state,(p),4,&s_.u)) return -1; \
++    if (!valid_float(s_.f)) return -1; \
++    (var)=s_.f; } while (0)
++#define SQ_STORE(p, v) do { if (!bus->store_word(bus->state,(p),(v))) return -1; } while (0)
++
++static int scene_span(uint32_t p, uint32_t size) {
++    return p && !(p & 3) && p <= UINT32_MAX-(size-1);
++}
++
++/* MULA, MADDA, MADD at 002BF3F4/3F8/3FC: three single-precision roundings. */
++static float scene_local(const float row[3], const float rel[3]) {
++    float acc = row[0]*rel[0];
++    acc = acc + row[1]*rel[1];
++    return acc + row[2]*rel[2];
++}
++
++int scene_publish(const UpdateBus *bus, uint32_t out, uint32_t object,
++                  const GeometryResult *result) {
++    Scalar fraction;
++    if (!bus || !bus->store_word || !result || !scene_span(out,0x20) || !object ||
++        !valid_float(result->fraction) || result->fraction < 0 || result->fraction > 1)
++        return 0;
++    fraction.f = result->fraction;
++    return bus->store_word(bus->state,out,object) &&
++           bus->store_word(bus->state,out+0x1c,fraction.u);
++}
++
++int scene_query(const UpdateBus *bus, uint32_t manager, uint32_t mask,
++                const float start[3], const float end[3], uint32_t out,
++                uint32_t *budget, const SceneQueryHooks *hooks) {
++    /* 002B82D8 clears these manager halfwords in this order. */
++    static const uint32_t clears[4] = { 0x78, 0x62, 0x44, 0x18 };
++    const Scalar epsilon = { 0x3727c5acu }; /* 002BF210 */
++    float snapped[3], local_start[3], local_end[3];
++    uint32_t published = 0;
++    if (!bus || !bus->load || !bus->store_word || !bus->store_small || !hooks || !budget ||
++        !start || !end || !hooks->prepare || !hooks->enumerate || !hooks->narrow ||
++        !hooks->publish || !hooks->notify || !hooks->post || !hooks->finish) return -1;
++    if (!scene_span(manager,0x7a) || !scene_span(out,0x20)) return -1;
++    for (unsigned i=0; i<3; ++i)
++        if (!valid_float(start[i]) || !valid_float(end[i])) return -1;
++    if (!*budget) return -1;
++    /* 002BF1F4..002BF2A0: an end component within 1e-5 of start is start. */
++    for (unsigned i=0; i<3; ++i) {
++        Scalar delta = { .f = end[i]-start[i] };
++        if (!valid_float(delta.f)) return -1;
++        delta.u &= 0x7fffffffu;
++        snapped[i] = (end[i] == start[i] || delta.f < epsilon.f) ? start[i] : end[i];
++    }
++    for (unsigned i=0; i<4; ++i)
++        if (!bus->store_small(bus->state,manager+clears[i],2,0)) return -1;
++    /* 002BF2C0/2C4: the result word is cleared before any candidate. */
++    SQ_STORE(out,0);
++    SQ_STORE(out+0x1c,0x40000000u);
++    if (!hooks->prepare(bus->state,manager,start,snapped)) return -1;
++    for (;;) {
++        /* 002BF378/37C/380: three basis rows at +10 and the position at +34. */
++        float rows[3][3], position[3], limit;
++        SceneCandidate candidate;
++        GeometryResult result = {{0,0,0},{0,0,0},0,0,0};
++        uint32_t parent, receiver;
++        int status;
++        if (!*budget) return -1;
++        --*budget;
++        status = hooks->enumerate(bus->state,manager,mask,budget,&candidate);
++        if (status < 0 || status > 1) return -1;
++        if (!status) break;
++        /* 002BF374/384: object+4, then +0C of that, is the receiver. */
++        if (!scene_span(candidate.object,0x40)) return -1;
++        SQ_READ(candidate.object+4,4,parent);
++        if (!scene_span(parent,16)) return -1;
++        SQ_READ(parent+12,4,receiver);
++        if (!receiver || (receiver & 3)) return -1;
++        for (unsigned i=0; i<3; ++i)
++            for (unsigned j=0; j<3; ++j)
++                SQ_FLOAT(candidate.object+0x10+12*i+4*j,rows[i][j]);
++        for (unsigned i=0; i<3; ++i)
++            SQ_FLOAT(candidate.object+0x34+4*i,position[i]);
++        for (unsigned i=0; i<3; ++i) {
++            float rel_start[3], rel_end[3];
++            for (unsigned j=0; j<3; ++j) {
++                rel_start[j] = start[j]-position[j];
++                rel_end[j] = snapped[j]-position[j];
++            }
++            local_start[i] = scene_local(rows[i],rel_start);
++            local_end[i] = scene_local(rows[i],rel_end);
++            if (!valid_float(local_start[i]) || !valid_float(local_end[i])) return -1;
++        }
++        /* 002BF508: the limit is reloaded from out+1C for every candidate. */
++        SQ_FLOAT(out+0x1c,limit);
++        if (limit < 0) return -1;
++        result.fraction = limit;
++        status = hooks->narrow(bus->state,candidate.object,receiver,
++                               local_start,local_end,limit,&result);
++        if (status < 0) return -1;
++        if (!status) continue; /* 002BF52C: a rejected candidate publishes nothing */
++        if (!valid_float(result.fraction) || result.fraction < 0 || result.fraction > 1 ||
++            result.fraction > limit) return -1;
++        /* 002BF538: 00472A70(out, result, object). */
++        if (!hooks->publish(bus->state,out,candidate.object,&result)) return -1;
++        if (!hooks->notify(bus->state,manager,candidate.list,candidate.index)) return -1;
++        /* 002BF568: the loop continues after a publication. */
++    }
++    SQ_READ(out,4,published);
++    if (published && !hooks->post(bus->state,out,published)) return -1;
++    if (!hooks->finish(bus->state,manager)) return -1;
++    /* 002BF5B0/5BC: the result is whether the published word is nonzero. */
++    SQ_READ(out,4,published);
++    return published != 0;
++}
+diff -ruN a/native/runtime.c b/native/runtime.c
+--- a/native/runtime.c	2026-12-29 02:31:10.349469049 +0800
++++ b/native/runtime.c	2026-12-29 02:31:44.183477843 +0800
+@@ -58,88 +58,190 @@
+ }
+ 
+ /*
++ * Host stand-ins for the services 002BF168 calls whose bodies are not
++ * recovered. None of them performs guest work. A published hit still fails
++ * closed later: schedule_motion requires the impact hook, which stays null.
++ */
++static int runtime_accept(void *state, uint32_t manager, const float start[3], const float end[3]) {
++    (void)state; (void)manager; (void)start; (void)end;
++    return 1; /* manager slot +110 */
++}
++static int runtime_notify(void *state, uint32_t manager, uint32_t list, uint32_t index) {
++    (void)state; (void)manager; (void)list; (void)index;
++    return 1; /* manager slot +10C after a publication */
++}
++static int runtime_post(void *state, uint32_t out, uint32_t published) {
++    (void)state; (void)out; (void)published;
++    return 1; /* 004728C0 */
++}
++static int runtime_finish(void *state, uint32_t manager) {
++    (void)state; (void)manager;
++    return 1; /* manager slot +B8 */
++}
++
++/* Scratch inside the synthetic motion object's unread tail: 0x20 bytes for
++   the published output at +3A0 and the enumeration cursor at +3C0. */
++#define QUERY_OUT 0x3a0u
++#define QUERY_CURSOR 0x3c0u
++
++static int cursor_save(Runtime *rt, uint32_t group, uint32_t chain, uint32_t index,
++                       uint32_t visited) {
++    uint32_t c=rt->motion+QUERY_CURSOR;
++    return word(rt,c,group) && word(rt,c+4,chain) && word(rt,c+8,index) && word(rt,c+12,visited);
++}
++
++/* 002BD528/002B8118/002B80B0/002B8180 stand-in over the proxy manager: the
++   primary (mask bit 0) and secondary (mask bit 1) chains of every group
++   except the free pool. The original per-object test (table +108) is not
++   recovered; a clear shape byte +07 skips the record as before. The list
++   label passed to slot +10C is 2*group+chain with the record index. */
++static int runtime_enumerate(void *state, uint32_t manager, uint32_t mask, uint32_t *budget,
++                             SceneCandidate *candidate) {
++    Runtime *rt=state;
++    uint32_t groups, heads, records, c=rt->motion+QUERY_CURSOR, group, chain, index, visited;
++    if (!budget || !candidate || manager!=rt->manager) return -1;
++    if (!load(rt,manager+0xdc,2,&groups) || !groups || groups>1024 ||
++        !load(rt,manager+0xe0,4,&heads) || !load(rt,manager+0x34,4,&records) ||
++        records!=rt->records ||
++        !load(rt,c,4,&group) || !load(rt,c+4,4,&chain) || !load(rt,c+8,4,&index) ||
++        !load(rt,c+12,4,&visited)) return -1;
++    for (;;) {
++        uint32_t current, record, member, holder, object, parent, shape, enabled;
++        if (index==0xffff) {
++            for (;;) {
++                if (chain) { chain=0; group++; } else chain=1;
++                if (group>=groups) {
++                    if (!cursor_save(rt,group,chain,index,visited)) return -1;
++                    return 0;
++                }
++                if (!(mask & (chain ? 2u : 1u))) continue;
++                if (!load(rt,heads+10*group+(chain ? 6u : 0u),2,&index)) return -1;
++                if (index!=0xffff) break;
++            }
++        }
++        /* More visits than pool records means a cycle or duplicate membership. */
++        if (++visited>rt->count || index>=rt->count) return -1;
++        current=index;
++        record=records+704u*index;
++        if (!load(rt,record,2,&index) || !cursor_save(rt,group,chain,index,visited)) return -1;
++        if (!load(rt,record+0x10,2,&member) || member!=group) return -1;
++        if (!load(rt,record+0x14,4,&holder) || !holder || (holder&3) ||
++            !load(rt,holder,4,&object) || !object || (object&3)) return -1;
++        if (!load(rt,object+4,4,&parent) || !parent || (parent&3) ||
++            !load(rt,parent+12,4,&shape) || !shape || (shape&3)) return -1;
++        if (!load(rt,shape+7,1,&enabled)) return -1;
++        if (!enabled) continue;
++        *candidate=(SceneCandidate){2*group+chain,current,object};
++        return 1;
++    }
++}
++
++/* The former sphere proxy, now the receiver slot +58 stand-in in the object
++   frame. Its center, radius and clamped fraction are unchanged. */
++static int runtime_narrow(void *state, uint32_t object, uint32_t receiver,
++                          const float local_start[3], const float local_end[3],
++                          float limit, GeometryResult *result) {
++    Runtime *rt=state;
++    float rows[3][3], position[3], center_world[3], center[3]={0,0,0}, radius=0, radius2;
++    float delta[3], length2, t=0, closest[3], distance2;
++    if (!rt || !result || !rt->bus.load || !receiver || (receiver&3) || !finite_float(limit))
++        return -1;
++    if (!transform_point(&rt->bus,receiver,object+16,center_world) ||
++        !runtime_float(rt,receiver+0x38,&radius) || radius<0) return -1;
++    for (unsigned i=0; i<3; i++) {
++        if (!runtime_float(rt,object+0x10+12*i,&rows[i][0]) ||
++            !runtime_float(rt,object+0x14+12*i,&rows[i][1]) ||
++            !runtime_float(rt,object+0x18+12*i,&rows[i][2]) ||
++            !runtime_float(rt,object+0x34+4*i,&position[i])) return -1;
++    }
++    for (unsigned i=0; i<3; i++) {
++        float rel[3], acc;
++        for (unsigned j=0; j<3; j++) rel[j]=center_world[j]-position[j];
++        acc=rows[i][0]*rel[0]; acc=acc+rows[i][1]*rel[1]; center[i]=acc+rows[i][2]*rel[2];
++    }
++    for (unsigned i=0; i<3; i++) delta[i]=local_end[i]-local_start[i];
++    length2=delta[0]*delta[0]+delta[1]*delta[1]+delta[2]*delta[2];
++    radius2=radius*radius;
++    if (!finite_vector(center) || !finite_float(length2) || length2<0 || !finite_float(radius2))
++        return -1;
++    if (length2>0) {
++        float rel[3]={center[0]-local_start[0],center[1]-local_start[1],center[2]-local_start[2]};
++        float projection=rel[0]*delta[0]+rel[1]*delta[1]+rel[2]*delta[2];
++        if (!finite_float(projection)) return -1;
++        t=projection/length2;
++        if (!finite_float(t)) return -1;
++        if (t<0) t=0;
++        if (t>1) t=1;
++    }
++    for (unsigned i=0; i<3; i++) closest[i]=local_start[i]+t*delta[i];
++    distance2=0;
++    for (unsigned i=0; i<3; i++) {
++        float d=center[i]-closest[i];
++        distance2+=d*d;
++    }
++    if (!finite_float(distance2)) return -1;
++    if (!(distance2<=radius2) || limit<t) return 0;
++    result->fraction=t;
++    result->flag=1;
++    for (unsigned i=0; i<3; i++) {
++        float world=position[i], normal=0;
++        for (unsigned j=0; j<3; j++) world+=rows[j][i]*closest[j];
++        if (radius>0) normal=(closest[i]-center[i])/radius;
++        if (!finite_float(world) || !finite_float(normal)) return -1;
++        result->point[i]=world;
++        result->vector[i]=normal;
++    }
++    return 1;
++}
++
++/* 00472A70 stand-in: the two translated words, then the world hit point at
++   +04 as a host extension read back by runtime_query. */
++static int runtime_publish(void *state, uint32_t out, uint32_t object,
++                           const GeometryResult *result) {
++    Runtime *rt=state;
++    if (!scene_publish(&rt->bus,out,object,result)) return 0;
++    for (unsigned i=0; i<3; i++)
++        if (!word(rt,out+4+4*i,bits(result->point[i]))) return 0;
++    return 1;
++}
++
++static const SceneQueryHooks scene_hooks={
++    runtime_accept,runtime_enumerate,runtime_narrow,runtime_publish,
++    runtime_notify,runtime_post,runtime_finish};
++
++/*
+  * The recovered 002BF168 method clears query state, asks the manager for
+- * candidates and then walks bounded record lists before invoking each
+- * candidate's virtual geometry method. The exact shape callback is still an
+- * unresolved service. This proxy therefore implements only the evidence-backed
+- * candidate boundary: record -> holder -> object -> shape, the transformed
+- * center used by 002B84A0 and its +38 radius. A segment/radius test supplies a
+- * deterministic hit point without treating a guest address as executable.
++   candidates and then walks bounded record lists before invoking each
++ * candidate's virtual geometry method. scene_query now keeps those stages
++   separate. The runtime supplies the list membership walk and the sphere
++   narrow phase; the exact shape callback remains an unresolved service.
+  */
+ static int runtime_query(void *state, uint32_t manager, uint32_t target,
+                          const float start[3], const float end[3], float hit[3]) {
+     Runtime *rt=state;
+-    uint32_t groups=0;
+-    float delta[3], length2, best=2.0f, best_point[3];
+-    int found=0;
++    uint32_t groups=0, out=rt->motion+QUERY_OUT, c=rt->motion+QUERY_CURSOR, value;
++    int result;
+     if (!rt || manager!=rt->manager || target!=0x2bf168 ||
+         !finite_vector(start) || !finite_vector(end) || !hit ||
+         !rt->records || !rt->count || rt->count>MAX_BODIES ||
+         rt->records>UINT32_MAX-704u*(rt->count-1) ||
+-        !rt->bus.load)
++        !rt->bus.load || !rt->bus.store_word || !rt->bus.store_small)
++        return -1;
++    if (!load(rt,manager+0xdc,2,&groups) || !groups) return -1;
++    /* An exhausted secondary chain of group 0: the first call advances to the
++       primary chain of group 1, so the free pool is never enumerated. */
++    if (!word(rt,c,0) || !word(rt,c+4,1) || !word(rt,c+8,0xffff) || !word(rt,c+12,0))
+         return -1;
+-    if (!rt->bus.load(rt,manager+0xdc,2,&groups) || !groups) return -1;
+-    for (unsigned i=0; i<3; i++) delta[i]=end[i]-start[i];
+-    length2=delta[0]*delta[0]+delta[1]*delta[1]+delta[2]*delta[2];
+-    if (!finite_float(length2) || length2<0) return -1;
+     rt->queries++;
+-    for (unsigned i=0; i<rt->count; i++) {
+-        uint32_t record=rt->records+704u*i, group, holder, object;
+-        uint32_t parent=0, shape=0, enabled=0;
+-        float center[3], radius=0, radius2, t, closest[3], distance2;
+-        if (!rt->bus.load(rt,record+0x10,2,&group)) return -1;
+-        if (group==0xffff || group>=groups) continue;
+-        if (!rt->bus.load(rt,record+0x14,4,&holder) || !holder ||
+-            !rt->bus.load(rt,holder,4,&object) || !object)
+-            return -1;
+-        if (!rt->bus.load(rt,object+4,4,&parent)) return -1;
+-        if (parent) {
+-            if (!rt->bus.load(rt,parent+12,4,&shape)) return -1;
+-            if (shape) {
+-                if (!transform_point(&rt->bus,shape,object+16,center) ||
+-                    !runtime_float(rt,shape+0x38,&radius))
+-                    return -1;
+-                if (!finite_float(radius) || radius<0) return -1;
+-            } else {
+-                if (!runtime_float(rt,object+0x34,&center[0]) ||
+-                    !runtime_float(rt,object+0x38,&center[1]) ||
+-                    !runtime_float(rt,object+0x3c,&center[2]))
+-                    return -1;
+-            }
+-        } else if (!runtime_float(rt,object+0x34,&center[0]) ||
+-                   !runtime_float(rt,object+0x38,&center[1]) ||
+-                   !runtime_float(rt,object+0x3c,&center[2]))
+-            return -1;
+-        if (!finite_vector(center)) return -1;
+-        if (parent && shape &&
+-            !rt->bus.load(rt,shape+7,1,&enabled))
+-            return -1;
+-        if (parent && shape && !enabled) continue;
+-        radius2=radius*radius;
+-        if (!finite_float(radius2)) return -1;
+-        if (length2>0) {
+-            float rel[3]={center[0]-start[0],center[1]-start[1],center[2]-start[2]};
+-            float projection=rel[0]*delta[0]+rel[1]*delta[1]+rel[2]*delta[2];
+-            if (!finite_float(projection)) return -1;
+-            t=projection/length2;
+-            if (!finite_float(t)) return -1;
+-            if (t<0) t=0;
+-            if (t>1) t=1;
+-        } else t=0;
+-        for (unsigned j=0; j<3; j++) closest[j]=start[j]+t*delta[j];
+-        distance2=0;
+-        for (unsigned j=0; j<3; j++) {
+-            float d=center[j]-closest[j];
+-            distance2+=d*d;
+-        }
+-        if (!finite_float(distance2)) return -1;
+-        if (distance2<=radius2 && (!found || t<best)) {
+-            best=t; found=1;
+-            for (unsigned j=0; j<3; j++) best_point[j]=closest[j];
+-        }
++    result=scene_query(&rt->bus,manager,0xf,start,end,out,&rt->budget,&scene_hooks);
++    if (result!=1) return result;
++    for (unsigned i=0; i<3; i++) {
++        union {uint32_t u; float f;} v;
++        if (!load(rt,out+4+4*i,4,&value)) return -1;
++        v.u=value;
++        if (!finite_float(v.f)) return -1;
++        hit[i]=v.f;
+     }
+-    if (!found) return 0;
+-    for (unsigned i=0; i<3; i++) hit[i]=best_point[i];
+     return 1;
+ }
+ static int save_center(void *state, uint32_t owner, const float *point) {
+diff -ruN a/native/update.h b/native/update.h
+--- a/native/update.h	2026-12-29 02:31:10.349469049 +0800
++++ b/native/update.h	2026-12-29 02:31:44.183477843 +0800
+@@ -137,6 +137,48 @@
+                          float limit, uint32_t code, float scalar, float t,
+                          GeometryResult *out);
+ 
++/* 002BF168 (manager table slot +0E4). The loop is translated; the services
++   whose bodies are not recovered are required host hooks. A missing hook,
++   a failing hook, malformed guest data or an exhausted budget returns -1
++   without a published result being reported. Returns 0 for a valid miss and
++   1 only when the published output word is nonzero after the final service.
++   Out is at least 0x20 guest bytes: +00 published object, +1C limit.
++   `mask` is the caller's t2 byte. One budget unit is charged per enumerate
++   call, including the final end probe. */
++typedef struct { uint32_t list, index, object; } SceneCandidate;
++typedef struct {
++    /* Manager slot +110 after the state clears and output resets. */
++    int (*prepare)(void *state, uint32_t manager, const float start[3], const float end[3]);
++    /* 002BD528, 002B8118, 002B80B0 and 002B8180. Yield the next candidate
++       (1), report the end (0) or fail (-1). Shares the query budget. */
++    int (*enumerate)(void *state, uint32_t manager, uint32_t mask, uint32_t *budget,
++                     SceneCandidate *candidate);
++    /* Receiver slot +58 (002ACA90) in the object frame. result.fraction
++       already holds the limit, as 002ACAE0 stores it. Nonzero means accepted
++       with a finite fraction in [0,1] not above the limit. */
++    int (*narrow)(void *state, uint32_t object, uint32_t receiver,
++                  const float local_start[3], const float local_end[3],
++                  float limit, GeometryResult *result);
++    /* 00472A70 with (out, object, result). The next candidate receives the
++       limit reloaded from out+1C. */
++    int (*publish)(void *state, uint32_t out, uint32_t object,
++                   const GeometryResult *result);
++    /* Manager slot +10C after each publication. */
++    int (*notify)(void *state, uint32_t manager, uint32_t list, uint32_t index);
++    /* 004728C0(out, published+16) when the published word is nonzero. */
++    int (*post)(void *state, uint32_t out, uint32_t published);
++    /* Manager slot +0B8 before the result word is read. */
++    int (*finish)(void *state, uint32_t manager);
++} SceneQueryHooks;
++int scene_query(const UpdateBus *bus, uint32_t manager, uint32_t mask,
++                const float start[3], const float end[3], uint32_t out,
++                uint32_t *budget, const SceneQueryHooks *hooks);
++/* Default publication: out+00 = object (the published word observed at
++   002BF534) and out+1C = fraction (inferred; see the scene query notes).
++   Zero on a failed or invalid store. */
++int scene_publish(const UpdateBus *bus, uint32_t out, uint32_t object,
++                  const GeometryResult *result);
++
+ typedef struct {
+     float seconds;
+     float reciprocal;
+diff -ruN a/tools/check_scene_query.py b/tools/check_scene_query.py
+--- a/tools/check_scene_query.py	1970-01-01 08:00:00.000000000 +0800
++++ b/tools/check_scene_query.py	2026-12-29 02:31:44.183477843 +0800
+@@ -0,0 +1,353 @@
++"""Differential check for scene_query against the 002BF168 listing.
++
++Runs the real instruction words from analysis/query.txt (002BF168..002BF5E0)
++in a small interpreter, hooking only the call sites whose bodies are not
++recovered, then runs the same scenario through the native scene_query via
++``scene_query_test --differential`` and compares the result lines.
++
++Usage: py -3 -B tools/check_scene_query.py [path\\to\\query.txt] [test.exe]
++Nothing here needs the ISO or the stage 2 image.
++"""
++import math
++import random
++import struct
++import subprocess
++import sys
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parent.parent
++LISTING = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "analysis" / "query.txt"
++TEST = Path(sys.argv[2]) if len(sys.argv) > 2 else ROOT / "analysis" / "scene-query-test.exe"
++RAM = 0x10000
++MANAGER, TABLE, OUT, PARENT, RECEIVER = 0x1000, 0x1100, 0x2000, 0x3000, 0x3200
++OBJECTS = [0x4000 + 0x100 * i for i in range(6)]
++RETURN = 0xFFFFF0
++MASK = (1 << 64) - 1
++
++
++def f32(x):
++    try:
++        return struct.unpack("<f", struct.pack("<f", x))[0]
++    except OverflowError:
++        return math.copysign(math.inf, x)
++
++
++def bits(x):
++    return struct.unpack("<I", struct.pack("<f", x))[0]
++
++
++def value(x):
++    return struct.unpack("<f", struct.pack("<I", x & 0xFFFFFFFF))[0]
++
++
++class Memory:
++    def __init__(self):
++        self.ram = bytearray(RAM)
++        self.written = {}
++
++    def read(self, p, n):
++        if p < 0 or p + n > RAM:
++            raise ValueError(f"read {p:x}")
++        return int.from_bytes(self.ram[p:p + n], "little")
++
++    def write(self, p, n, v):
++        if p < 0 or p + n > RAM:
++            raise ValueError(f"write {p:x}")
++        self.ram[p:p + n] = (v & ((1 << 8 * n) - 1)).to_bytes(n, "little")
++        if n == 4:
++            self.written[p] = v & 0xFFFFFFFF
++
++
++class Scenario:
++    """Shared service models. scene_query_test.c mirrors these exactly."""
++
++    def __init__(self):
++        self.mem = Memory()
++        self.list_mask = [0] * 4
++        self.count = [0] * 4
++        self.object = [[0] * 16 for _ in range(4)]
++        self.steps = []
++        self.broadphase = 1
++        self.narrow = []
++        self.frames = []
++        self.notify = []
++
++
++def run(sc, start, end, mask):
++    mem = sc.mem
++    r = [0] * 32
++    f = [0.0] * 32
++    acc = 0.0
++    cond = False
++    r[29], r[31] = 0x7F00, RETURN
++    r[4], r[5], r[6], r[10] = MANAGER, 0x2100, OUT, mask  # a0, a1, a2, t2
++    for i in range(3):
++        mem.write(0x2100 + 4 + 4 * i, 4, bits(start[i]))
++        mem.write(0x2100 + 16 + 4 * i, 4, bits(end[i]))
++    words = {}
++    for line in LISTING.read_text(encoding="utf-8-sig").splitlines():
++        if len(line) > 9 and line[8] == ":":
++            words[int(line[:8], 16)] = int(line[10:18], 16)
++
++    def step_narrow():
++        a1, a2, limit = r[5], r[6], f[12]
++        sc.narrow.append(bits(limit))
++        # The object-frame segment the receiver sees: word, start, end at a1.
++        sc.frames.append([mem.read(a1 + 4 + 4 * i, 4) for i in range(6)])
++        mem.write(a2 + 0x1C, 4, bits(limit))  # 002ACAE0
++        accept, frac = sc.steps[len(sc.narrow) - 1] if len(sc.narrow) <= len(sc.steps) else (0, 0)
++        t = value(frac)
++        if not accept or limit < t:  # 001A28A4: limit < t rejects
++            return 0
++        mem.write(a2 + 0x1C, 4, frac)
++        return 1
++
++    def service(pc):
++        """Bodies not recovered; the models match scene_query_test.c."""
++        r[31] = pc + 8
++        r[2] = 0
++        if pc == 0x2BF2A4:  # 002B82D8, from query-manager.txt
++            for off in (0x78, 0x62, 0x44, 0x18):
++                mem.write(r[4] + off, 2, 0)
++        elif pc == 0x2BF2F0:
++            r[2] = sc.broadphase
++        elif pc == 0x2BF310:
++            r[2] = sc.list_mask[r[19]]
++        elif pc == 0x2BF330:
++            r[2] = sc.count[r[19]]
++        elif pc == 0x2BF364:
++            r[2] = sc.object[r[19]][r[17]]
++        elif pc == 0x2BF524:
++            r[2] = step_narrow()
++        elif pc == 0x2BF538:  # 00472A70(out, result, object); a1 is s4 until the delay slot
++            mem.write(r[4], 4, r[6])
++            mem.write(r[4] + 0x1C, 4, mem.read(r[20] + 0x1C, 4))
++        elif pc == 0x2BF554:
++            sc.notify.append((r[19], r[17]))
++        # 0x2BF2D0 (+110), 0x2BF590 (004728C0) and 0x2BF5A0 (+B8) are empty.
++
++    hooks = {0x2BF2A4, 0x2BF2D0, 0x2BF2F0, 0x2BF310, 0x2BF330, 0x2BF364,
++             0x2BF524, 0x2BF538, 0x2BF554, 0x2BF590, 0x2BF5A0}
++    signed = lambda x: x - (1 << 64) if x >> 63 else x
++    pc, nxt = 0x2BF168, 0x2BF16C
++    for _ in range(200000):
++        if pc == RETURN:
++            break
++        if pc in hooks:
++            service(pc)
++            pc, nxt = nxt, nxt + 4
++            continue
++        w = words[pc]
++        op = w >> 26
++        rs, rt, rd = (w >> 21) & 31, (w >> 16) & 31, (w >> 11) & 31
++        imm = w & 0xFFFF
++        simm = imm - 0x10000 if imm & 0x8000 else imm
++        jump = None
++        if op == 0:
++            fn = w & 63
++            if fn == 0x00:  # nop
++                pass
++            elif fn == 0x2D:  # daddu
++                r[rd] = (r[rs] + r[rt]) & MASK
++            elif fn == 0x24:
++                r[rd] = r[rs] & r[rt]
++            elif fn == 0x2A:
++                r[rd] = int(signed(r[rs]) < signed(r[rt]))
++            elif fn == 0x2B:
++                r[rd] = int(r[rs] < r[rt])
++            elif fn == 8:
++                jump = r[rs]
++            else:
++                raise ValueError(f"special {fn:02x} at {pc:08X}")
++        elif op in (2, 3):
++            jump = ((pc + 4) & 0xF0000000) | ((w & 0x3FFFFFF) << 2)
++            if op == 3:
++                r[31] = pc + 8
++        elif op in (4, 5, 6):
++            taken = {4: r[rs] == r[rt], 5: r[rs] != r[rt], 6: signed(r[rs]) <= 0}[op]
++            if taken:
++                jump = nxt + 4 * simm
++        elif op in (8, 9):
++            r[rt] = (r[rs] + simm) & MASK
++        elif op == 10:
++            r[rt] = int(signed(r[rs]) < simm)
++        elif op == 11:
++            r[rt] = int(r[rs] < (simm & MASK))
++        elif op == 12:
++            r[rt] = r[rs] & imm
++        elif op == 13:
++            r[rt] = r[rs] | imm
++        elif op == 14:
++            r[rt] = r[rs] ^ imm
++        elif op == 15:
++            r[rt] = imm << 16
++        elif op == 17:
++            fmt, fs, fd = rs, (w >> 11) & 31, (w >> 6) & 31
++            ft = rt
++            fn = w & 63
++            if fmt == 0:
++                r[rt] = bits(f[fs])
++            elif fmt == 4:
++                f[fs] = value(r[rt])
++            elif fmt == 8:
++                taken = ((rt & 1) == 1) == cond
++                if taken:
++                    jump = nxt + 4 * imm
++                elif rt & 2:  # branch-likely: skip the delay slot
++                    nxt += 4
++            elif fmt == 16:
++                if fn == 0x00: f[fd] = f32(f[fs] + f[ft])
++                elif fn == 0x01: f[fd] = f32(f[fs] - f[ft])
++                elif fn == 0x02: f[fd] = f32(f[fs] * f[ft])
++                elif fn == 0x03: f[fd] = f32(f[fs] / f[ft])
++                elif fn == 0x05: f[fd] = abs(f[fs])
++                elif fn == 0x06: f[fd] = f[fs]
++                elif fn == 0x32: cond = f[fs] == f[ft]
++                elif fn == 0x34: cond = f[fs] < f[ft]
++                elif fn == 0x36: cond = f[fs] <= f[ft]
++                elif fn == 0x1A: acc = f32(f[fs] * f[ft])
++                elif fn == 0x1C: f[fd] = f32(acc + f32(f[fs] * f[ft]))
++                elif fn == 0x1E: acc = f32(acc + f32(f[fs] * f[ft]))
++                else: raise ValueError(f"c1 {fn:02x} at {pc:08X}")
++            else:
++                raise ValueError(f"fmt {fmt} at {pc:08X}")
++        elif op in (32, 33, 34, 35, 36, 37):
++            p = (r[rs] + simm) & MASK
++            n = {32: 1, 33: 2, 34: 2, 35: 4, 36: 1, 37: 2}[op]
++            v = mem.read(p, n)
++            if op in (32, 33) and v >> (8 * n - 1):
++                v -= 1 << 8 * n
++            r[rt] = v & MASK
++        elif op in (40, 41, 43):
++            mem.write((r[rs] + simm) & MASK, {40: 1, 41: 2, 43: 4}[op], r[rt])
++        elif op == 49:
++            f[rt] = value(mem.read((r[rs] + simm) & MASK, 4))
++        elif op == 57:
++            mem.write((r[rs] + simm) & MASK, 4, bits(f[rt]))
++        elif op == 55:
++            r[rt] = mem.read((r[rs] + simm) & MASK, 8)
++        elif op == 63:
++            mem.write((r[rs] + simm) & MASK, 8, r[rt])
++        else:
++            raise ValueError(f"op {op} at {pc:08X} {w:08X}")
++        pc, nxt = nxt, nxt + 4
++        if jump is not None:
++            nxt = jump
++    else:
++        raise ValueError("instruction budget")
++    return [1 if r[2] else 0, mem.read(OUT, 4), mem.read(OUT + 0x1C, 4), len(sc.narrow), len(sc.notify)]
++
++
++def format_result(sc, res):
++    text = f"{int(res[0])} {res[1]:x} {res[2]:x} {res[3]} {res[4]}"
++    for a, b in sc.notify[:64]:
++        text += f" {a:x}:{b:x}"
++    for x, frame in zip(sc.narrow[:64], sc.frames[:64]):
++        text += f" {x:x}" + "".join(f".{v:x}" for v in frame)
++    return text
++
++
++def build(seed):
++    rng = random.Random(seed)
++    sc = Scenario()
++    mem = sc.mem
++    mem.write(MANAGER + 0x84, 4, TABLE)
++    for slot in (0x110, 0x10C, 0xB8):
++        mem.write(TABLE + slot, 4, 0x2BF000 + slot)
++    for a in OBJECTS:
++        mem.write(a + 4, 4, PARENT)
++        mem.write(PARENT + 12, 4, RECEIVER)
++        for i in range(12):
++            mem.write(a + 0x10 + 4 * i, 4, bits(rng.uniform(-2, 2)))
++    for lst in range(4):
++        sc.list_mask[lst] = rng.randint(0, 3)
++        sc.count[lst] = rng.randint(0, 5)
++        for i in range(sc.count[lst]):
++            sc.object[lst][i] = rng.choice(OBJECTS)
++    sc.broadphase = 1 if any(sc.count[l] for l in range(4)) else 0
++    return sc
++
++
++def line(name, sc, start, end, mask, budget):
++    text = f"{name} {mask:x} " + " ".join(f"{bits(x):x}" for x in start + end) + f" {budget} "
++    mem = " ".join(f"{p:x}:{v:x}" for p, v in sorted(sc.mem.written.items()))
++    steps = " ".join(f"{a}:{t:x}" for a, t in sc.steps)
++    lists = " ".join(f"{sc.list_mask[l]} {sc.count[l]} " + " ".join(f"{o:x}" for o in sc.object[l][:sc.count[l]])
++                     for l in range(4))
++    return text + f"{len(sc.mem.written)} {mem} {len(sc.steps)} {steps} {lists}"
++
++
++def main():
++    cases = []
++    # Fixed: hit, miss, nearest 0.8/0.3/0.5, reverse order, rejection, empty mask.
++    fixed = [
++        ("hit", 1, 0x3F000000), ("miss", 0, 0x3F000000),
++        ("nearest-a", 1, 0x3F4CCCCD), ("nearest-b", 1, 0x3E99999A), ("nearest-c", 1, 0x3F000000),
++        ("reject-first", 0, 0x3F000000),
++    ]
++    for name, accept, frac in fixed:
++        sc = build(0)
++        sc.list_mask = [1, 0, 0, 0]
++        sc.count = [3, 0, 0, 0] if name.startswith("nearest") or name == "reject-first" else [1, 0, 0, 0]
++        sc.object[0][:3] = OBJECTS[:3]
++        sc.steps = [(accept, frac)] if not name.startswith("nearest") else [
++            (1, 0x3F4CCCCD), (1, 0x3E99999A), (1, 0x3F000000)]
++        if name == "reject-first":
++            sc.steps = [(0, 0x3F000000), (1, 0x3F000000)]
++        cases.append((name, sc, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], 0xF, 100))
++    cases.append(("masked-off", build(0), [0.0] * 3, [1.0] * 3, 0x0, 100))
++    # Equal fractions: the second candidate passes (limit < t is false) and wins.
++    tie = build(0)
++    tie.list_mask, tie.count, tie.object[0][:2] = [1, 0, 0, 0], [2, 0, 0, 0], OBJECTS[1:3]
++    tie.steps = [(1, 0x3F000000), (1, 0x3F000000)]
++    cases.append(("tie", tie, [0.5, -0.5, 2.0], [3.0, 4.0, -6.0], 0xF, 100))
++    # 002BF220: strictly below 1e-5 snaps; equal does not. c.eq.s skips too.
++    for name, dx in (("snap-below", 0x3727C5AB), ("snap-equal", 0x3727C5AC), ("snap-above", 0x3727C5AD)):
++        sc = build(0)
++        sc.list_mask, sc.count, sc.object[0][0] = [1, 0, 0, 0], [1, 0, 0, 0], OBJECTS[0]
++        sc.steps = [(1, 0x3F000000)]
++        cases.append((name, sc, [0.0, -2.0, 0.0], [value(dx), -2.0, 1.0], 0xF, 100))
++    # Zero-length segment and a candidate whose hook never runs out of steps.
++    zero = build(0)
++    zero.list_mask, zero.count = [1, 0, 0, 0], [1, 0, 0, 0]
++    zero.steps = [(1, 0)]
++    cases.append(("zero-segment", zero, [3.0, -4.0, 5.0], [3.0, -4.0, 5.0], 0xF, 100))
++    # 002BF1F4..2A0: end components within 1e-5 of start are replaced by start.
++    snap = build(0)
++    snap.list_mask, snap.count, snap.object[0][0] = [1, 0, 0, 0], [1, 0, 0, 0], OBJECTS[0]
++    snap.steps = [(1, 0x3F000000)]
++    cases.append(("snap", snap, [1.0, 2.0, 3.0], [1.000001, 7.0, 8.0], 0xF, 100))
++    for seed in range(48):
++        sc = build(seed + 1)
++        rng = random.Random(seed + 100)
++        start = [f32(rng.uniform(-5, 5)) for _ in range(3)]
++        end = [f32(rng.uniform(-5, 5)) for _ in range(3)]
++        if seed % 7 == 0:  # tiny components exercise the 002BF1F4..2A0 snap
++            end = [f32(start[i] + value(rng.choice([0, 0x3727C5A0, 0x3727C5AB, 0x3727C5AC, 0x3727C5AD, 0x38800000])))
++                   for i in range(3)]
++        sc.steps = [(rng.randint(0, 1), rng.choice([0, 0x3E800000, 0x3E99999A, 0x3F000000,
++                                                     0x3F400000, 0x3F800000, 0x3F000001]))
++                    for _ in range(24)]
++        cases.append((f"random{seed}", sc, start, end, rng.randint(0, 15), 100))
++    lines, expected = [], []
++    for name, sc, start, end, mask, budget in cases:
++        res = run(sc, start, end, mask)
++        expected.append(format_result(sc, res))
++        lines.append(line(name, sc, start, end, mask, budget))
++    proc = subprocess.run([str(TEST), "--differential"], input="\n".join(lines) + "\n",
++                          capture_output=True, text=True, check=True)
++    actual = proc.stdout.splitlines()
++    if len(actual) != len(expected):
++        raise ValueError(f"native produced {len(actual)} lines for {len(expected)} scenarios")
++    bad = 0
++    for (name, *_), e, a in zip(cases, expected, actual):
++        if e != a:
++            bad += 1
++            print(f"MISMATCH {name}\n  MIPS   {e}\n  native {a}")
++    if bad:
++        raise SystemExit(f"{bad} of {len(cases)} scenarios differ")
++    print(f"PASS {len(cases)} scene query scenarios matched the 002BF168 listing")
++
++
++if __name__ == "__main__":
++    main()
+diff -ruN a/tools/scene_query_test.c b/tools/scene_query_test.c
+--- a/tools/scene_query_test.c	1970-01-01 08:00:00.000000000 +0800
++++ b/tools/scene_query_test.c	2026-12-29 02:31:44.183477843 +0800
+@@ -0,0 +1,398 @@
++/*
++ * Fixtures for scene_query (002BF168).
++ *
++ * Default mode runs hand-derived cases from the listing and exits nonzero
++ * on the first mismatch. --differential reads scenario lines on stdin, runs
++ * each through scene_query with the same scripted services, and prints one
++ * result line per scenario for check_scene_query.py to compare against the
++ * MIPS interpreter. Nothing here needs the ISO or the stage 2 image.
++ */
++#include <stdio.h>
++#include <string.h>
++#include <stdlib.h>
++#include "../native/geometry.c"
++
++#define RAM 0x10000u
++static uint8_t ram[RAM];
++static uint32_t fail_store; /* word store that must fail ... */
++static unsigned fail_after;  /* ... after this many stores to that address */
++static unsigned stores;
++
++static int bus_load(void *state, uint32_t p, unsigned n, uint32_t *v) {
++    (void)state;
++    if ((n!=1 && n!=2 && n!=4) || (p&(n-1)) || p>RAM-n) return 0;
++    *v=0;
++    for (unsigned i=0; i<n; i++) *v|=(uint32_t)ram[p+i]<<(8*i);
++    return 1;
++}
++static int bus_store(void *state, uint32_t p, unsigned n, uint32_t v) {
++    (void)state;
++    if ((n!=1 && n!=2 && n!=4) || (p&(n-1)) || p>RAM-n) return 0;
++    if (n==4) { stores++; if (p==fail_store && !fail_after--) return 0; }
++    for (unsigned i=0; i<n; i++) ram[p+i]=(uint8_t)(v>>(8*i));
++    return 1;
++}
++static int bus_word(void *state, uint32_t p, uint32_t v) { return bus_store(state,p,4,v); }
++static UpdateBus bus={0,bus_load,0,bus_word,bus_store};
++
++static void put(uint32_t p, uint32_t v) { bus_store(0,p,4,v); }
++static void puth(uint32_t p, uint32_t v) { bus_store(0,p,2,v); }
++static void putf(uint32_t p, float f) { union {float f; uint32_t u;} x={f}; put(p,x.u); }
++static uint32_t get(uint32_t p) { uint32_t v; bus_load(0,p,4,&v); return v; }
++
++/* Scripted services. They mirror the models in check_scene_query.py. */
++typedef struct { uint32_t accept, fraction; } Step;
++typedef struct {
++    uint32_t mask[4], count[4], object[4][16];
++    Step step[64];
++    unsigned steps, narrow, notify;
++    uint32_t notified[64][2], limits[64];
++    float local_start[64][3], local_end[64][3];
++    int cycle, publish_fail, ignore_limit, list, index;
++} Script;
++static Script script;
++
++static void reset(void) { memset(&script,0,sizeof script); bus.state=&script; fail_store=0; fail_after=0; stores=0; }
++static int h_prepare(void *s, uint32_t m, const float a[3], const float b[3]) {
++    (void)s;(void)m;(void)a;(void)b; return 1; }
++static int h_enumerate(void *state, uint32_t m, uint32_t mask, uint32_t *budget, SceneCandidate *c) {
++    Script *s=state; (void)m; (void)budget; /* scene_query charges the budget */
++    if (s->cycle) { c->list=0; c->index=s->index++; c->object=s->object[0][0]; return 1; }
++    for (;;) {
++        if (s->list>3) return 0;
++        if (!(s->mask[s->list]&mask) || s->count[s->list]<=0 || (unsigned)s->index>=s->count[s->list]) {
++            s->list++; s->index=0; continue;
++        }
++        c->list=(uint32_t)s->list; c->index=(uint32_t)s->index;
++        c->object=s->object[s->list][s->index++];
++        return 1;
++    }
++}
++static uint32_t bits_of(float f) { union {float f; uint32_t u;} x={f}; return x.u; }
++static float float_of(uint32_t u) { union {uint32_t u; float f;} x={u}; return x.f; }
++static int h_narrow(void *state, uint32_t object, uint32_t receiver, const float ls[3],
++                    const float le[3], float limit, GeometryResult *r) {
++    Script *s=state; (void)object; (void)receiver;
++    Step step={0,0};
++    if (s->narrow<64) {
++        s->limits[s->narrow]=bits_of(limit);
++        for (unsigned i=0; i<3; i++) { s->local_start[s->narrow][i]=ls[i]; s->local_end[s->narrow][i]=le[i]; }
++    }
++    if (s->narrow<s->steps) step=s->step[s->narrow];
++    s->narrow++;
++    /* 001A28A4: limit < t rejects; an accepted face stores t at +1C. */
++    if (!step.accept || (!s->ignore_limit && limit<float_of(step.fraction))) return 0;
++    r->fraction=float_of(step.fraction);
++    return 1;
++}
++static int h_publish(void *state, uint32_t out, uint32_t object,
++                     const GeometryResult *r) {
++    Script *s=state;
++    if (s->publish_fail==1) return 0;
++    if (s->publish_fail==2) { put(out,object); return 0; }
++    return scene_publish(&bus,out,object,r);
++}
++static int h_notify(void *state, uint32_t m, uint32_t list, uint32_t index) {
++    Script *s=state; (void)m;
++    if (s->notify<64) { s->notified[s->notify][0]=list; s->notified[s->notify][1]=index; }
++    s->notify++;
++    return 1;
++}
++static int h_post(void *s, uint32_t out, uint32_t published) { (void)s;(void)out;(void)published; return 1; }
++static int h_finish(void *s, uint32_t m) { (void)s;(void)m; return 1; }
++static SceneQueryHooks hooks={h_prepare,h_enumerate,h_narrow,h_publish,h_notify,h_post,h_finish};
++
++#define MANAGER 0x1000u
++#define OUT 0x2000u
++#define PARENT 0x3000u
++#define SHAPE 0x3100u
++#define RECEIVER 0x3200u
++#define OBJECT 0x4000u
++
++static uint32_t object_at(uint32_t address, float rows[3][3], const float position[3]) {
++    put(address+4,PARENT);
++    for (unsigned i=0; i<3; i++)
++        for (unsigned j=0; j<3; j++) putf(address+0x10+12*i+4*j,rows[i][j]);
++    for (unsigned i=0; i<3; i++) putf(address+0x34+4*i,position[i]);
++    return address;
++}
++static void identity(float rows[3][3], float position[3]) {
++    for (unsigned i=0; i<3; i++) {
++        for (unsigned j=0; j<3; j++) rows[i][j]=i==j;
++        position[i]=0;
++    }
++}
++static void setup(void) {
++    float rows[3][3], position[3];
++    memset(ram,0,sizeof ram);
++    reset();
++    put(PARENT+12,RECEIVER);
++    identity(rows,position);
++    object_at(OBJECT,rows,position);
++    script.mask[0]=1; script.count[0]=1; script.object[0][0]=OBJECT;
++    put(OUT,0xdeadbeefu); put(OUT+0x1c,0xdeadbeefu);
++    stores=0;
++}
++
++static int failures;
++static void expect(const char *name, int ok, const char *detail) {
++    printf("%s %s: %s\n", ok ? "PASS" : "FAIL", name, detail);
++    if (!ok) failures++;
++}
++
++static void run_cases(void) {
++    float rows[3][3], position[3];
++    uint32_t budget;
++    int r;
++
++    /* Valid hit: one candidate, accepted at 0.5. */
++    setup();
++    script.steps=1; script.step[0].accept=1; script.step[0].fraction=0x3f000000u;
++    budget=16; r=scene_query(&bus,MANAGER,0xf,(float[]){0,0,0},(float[]){1,1,1},OUT,&budget,&hooks);
++    expect("valid hit", r==1 && get(OUT)==OBJECT && get(OUT+0x1c)==0x3f000000u &&
++           script.notify==1 && script.notified[0][0]==0 && script.notified[0][1]==0,
++           "return 1, published receiver and fraction 0.5, one +10C call (list 0, index 0)");
++
++    /* Valid miss: the only candidate is rejected. */
++    setup();
++    script.steps=1;
++    budget=16; r=scene_query(&bus,MANAGER,0xf,(float[]){0,0,0},(float[]){1,1,1},OUT,&budget,&hooks);
++    expect("valid miss", r==0 && get(OUT)==0 && get(OUT+0x1c)==0x40000000u && script.notify==0,
++           "return 0, cleared word, limit stays 2.0, no publication");
++
++    /* Nearest of three in list order 0.8, 0.3, 0.5: all are tested, the
++       limit handed to the third is 0.3 so it is rejected. */
++    setup();
++    identity(rows,position);
++    object_at(OBJECT+0x100,rows,position); object_at(OBJECT+0x200,rows,position);
++    script.count[0]=3; script.object[0][1]=OBJECT+0x100; script.object[0][2]=OBJECT+0x200;
++    script.steps=3; script.step[0].accept=script.step[1].accept=script.step[2].accept=1;
++    script.step[0].fraction=0x3f4ccccdu; script.step[1].fraction=0x3e99999au;
++    script.step[2].fraction=0x3f000000u;
++    budget=16; r=scene_query(&bus,MANAGER,0xf,(float[]){0,0,0},(float[]){1,1,1},OUT,&budget,&hooks);
++    expect("nearest of three", r==1 && script.narrow==3 && script.notify==2 &&
++           script.limits[0]==0x40000000u && script.limits[1]==0x3f4ccccdu &&
++           script.limits[2]==0x3e99999au && get(OUT+0x1c)==0x3e99999au &&
++           script.notified[1][1]==1,
++           "limits 2.0, 0.8, 0.3; second candidate published; third rejected");
++    /* Same fractions in order 0.3, 0.8, 0.5: only the first publishes. */
++    setup();
++    object_at(OBJECT+0x100,rows,position); object_at(OBJECT+0x200,rows,position);
++    script.count[0]=3; script.object[0][1]=OBJECT+0x100; script.object[0][2]=OBJECT+0x200;
++    script.steps=3; script.step[0].accept=script.step[1].accept=script.step[2].accept=1;
++    script.step[1].fraction=0x3f4ccccdu; script.step[0].fraction=0x3e99999au;
++    script.step[2].fraction=0x3f000000u;
++    budget=16; r=scene_query(&bus,MANAGER,0xf,(float[]){0,0,0},(float[]){1,1,1},OUT,&budget,&hooks);
++    expect("nearest first", r==1 && script.narrow==3 && script.notify==1 && get(OUT+0x1c)==0x3e99999au,
++           "later candidates still receive the narrowed limit");
++
++    /* Candidate rejection: a rejected candidate publishes nothing and the
++       loop reaches the later hit. */
++    setup();
++    object_at(OBJECT+0x100,rows,position);
++    script.count[0]=2; script.object[0][1]=OBJECT+0x100;
++    script.steps=2; script.step[1].accept=1; script.step[1].fraction=0x3f000000u;
++    budget=16; r=scene_query(&bus,MANAGER,0xf,(float[]){0,0,0},(float[]){1,1,1},OUT,&budget,&hooks);
++    expect("candidate rejection", r==1 && script.narrow==2 && script.notify==1 &&
++           script.notified[0][1]==1 && get(OUT+0x1c)==0x3f000000u,
++           "index 0 skipped, index 1 published");
++
++    /* List masks combine with the caller mask by AND (002BF324). */
++    setup();
++    script.mask[0]=2; script.mask[1]=1; script.count[1]=1; script.object[1][0]=OBJECT;
++    script.steps=1; script.step[0].accept=1; script.step[0].fraction=0x3f000000u;
++    budget=16; r=scene_query(&bus,MANAGER,0x1,(float[]){0,0,0},(float[]){1,1,1},OUT,&budget,&hooks);
++    expect("list mask", r==1 && script.narrow==1 && script.notified[0][0]==1,
++           "list 0 is masked off, list 1 supplies the candidate");
++
++    /* Invalid targets fail before any write. */
++    setup();
++    budget=16; r=scene_query(&bus,MANAGER,0xf,(float[]){0,0,0},(float[]){1,1,1},0,&budget,&hooks);
++    expect("invalid target: null output", r==-1 && stores==0, "no store");
++    setup();
++    budget=16; r=scene_query(&bus,MANAGER,0xf,(float[]){0,0,0},(float[]){1,1,1},OUT+2,&budget,&hooks);
++    expect("invalid target: misaligned output", r==-1 && stores==0, "no store");
++    setup();
++    budget=16; r=scene_query(&bus,0,0xf,(float[]){0,0,0},(float[]){1,1,1},OUT,&budget,&hooks);
++    expect("invalid target: null manager", r==-1 && stores==0, "no store");
++    setup();
++    budget=16; r=scene_query(&bus,MANAGER,0xf,(float[]){0,0,0},(float[]){1,1,0.0f/0.0f},OUT,&budget,&hooks);
++    expect("invalid target: NaN endpoint", r==-1 && stores==0, "no store");
++    setup();
++    { SceneQueryHooks broken=hooks; broken.narrow=0;
++      budget=16; r=scene_query(&bus,MANAGER,0xf,(float[]){0,0,0},(float[]){1,1,1},OUT,&budget,&broken); }
++    expect("invalid target: missing hook", r==-1 && stores==0, "no store");
++
++    /* Malformed candidates: object+4 and parent+0C are dereferenced by the
++       original without checks; the native path fails closed. */
++    setup();
++    put(OBJECT+4,0);
++    budget=16; r=scene_query(&bus,MANAGER,0xf,(float[]){0,0,0},(float[]){1,1,1},OUT,&budget,&hooks);
++    expect("malformed: null parent", r==-1 && script.narrow==0 && get(OUT)==0, "rejected before narrow phase");
++    setup();
++    put(PARENT+12,0);
++    budget=16; r=scene_query(&bus,MANAGER,0xf,(float[]){0,0,0},(float[]){1,1,1},OUT,&budget,&hooks);
++    expect("malformed: null receiver", r==-1 && script.narrow==0, "rejected before narrow phase");
++    setup();
++    put(OBJECT+0x34,0x7fc00000u);
++    budget=16; r=scene_query(&bus,MANAGER,0xf,(float[]){0,0,0},(float[]){1,1,1},OUT,&budget,&hooks);
++    expect("malformed: NaN position", r==-1 && script.narrow==0, "rejected before narrow phase");
++    setup();
++    script.steps=1; script.step[0].accept=1; script.step[0].fraction=0x40000000u; /* 2.0 > 1 */
++    budget=16; r=scene_query(&bus,MANAGER,0xf,(float[]){0,0,0},(float[]){1,1,1},OUT,&budget,&hooks);
++    expect("malformed: fraction outside [0,1]", r==-1 && script.notify==0, "contract violation");
++    setup();
++    identity(rows,position); object_at(OBJECT+0x100,rows,position);
++    script.count[0]=2; script.object[0][1]=OBJECT+0x100;
++    script.steps=2; script.step[0].accept=1; script.step[0].fraction=0x3e99999au;
++    script.step[1].accept=1; script.step[1].fraction=0x3f000000u;
++    script.ignore_limit=1; /* a hook that breaks the +58 contract */
++    budget=16; r=scene_query(&bus,MANAGER,0xf,(float[]){0,0,0},(float[]){1,1,1},OUT,&budget,&hooks);
++    expect("malformed: fraction above limit", r==-1 && script.notify==1, "second acceptance rejected");
++
++    /* Cyclic enumeration: bounded only by the budget. */
++    setup();
++    script.cycle=1;
++    budget=50; r=scene_query(&bus,MANAGER,0xf,(float[]){0,0,0},(float[]){1,1,1},OUT,&budget,&hooks);
++    expect("cyclic candidates", r==-1 && script.narrow==50 && budget==0 && get(OUT)==0,
++           "50 candidates, then budget exhaustion");
++
++    /* Budget exhaustion before and after a publication. */
++    setup();
++    budget=0; r=scene_query(&bus,MANAGER,0xf,(float[]){0,0,0},(float[]){1,1,1},OUT,&budget,&hooks);
++    expect("budget: exhausted at entry", r==-1 && stores==0 && get(OUT)==0xdeadbeefu, "no write");
++    setup();
++    script.steps=1; script.step[0].accept=1; script.step[0].fraction=0x3f000000u;
++    budget=1; r=scene_query(&bus,MANAGER,0xf,(float[]){0,0,0},(float[]){1,1,1},OUT,&budget,&hooks);
++    expect("budget: exhausted after publication", r==-1 && budget==0 && get(OUT)==OBJECT,
++           "the published word is not reported as a hit");
++
++    /* Publication failure is distinct from a miss and from a hit. */
++    setup();
++    script.steps=1; script.step[0].accept=1; script.step[0].fraction=0x3f000000u;
++    script.publish_fail=1;
++    budget=16; r=scene_query(&bus,MANAGER,0xf,(float[]){0,0,0},(float[]){1,1,1},OUT,&budget,&hooks);
++    expect("publication: hook fails", r==-1 && get(OUT)==0 && script.notify==0, "no notification");
++    setup();
++    script.steps=1; script.step[0].accept=1; script.step[0].fraction=0x3f000000u;
++    script.publish_fail=2;
++    budget=16; r=scene_query(&bus,MANAGER,0xf,(float[]){0,0,0},(float[]){1,1,1},OUT,&budget,&hooks);
++    expect("publication: partial write", r==-1 && get(OUT)==OBJECT && script.notify==0,
++           "partial output is discarded through the return value");
++    setup();
++    script.steps=1; script.step[0].accept=1; script.step[0].fraction=0x3f000000u;
++    fail_store=OUT+0x1c; fail_after=1; /* the reset store succeeds, the publication store fails */
++    budget=16; r=scene_query(&bus,MANAGER,0xf,(float[]){0,0,0},(float[]){1,1,1},OUT,&budget,&hooks);
++    expect("publication: bus store fails", r==-1 && get(OUT)==OBJECT && script.notify==0,
++           "scene_publish reports the failed limit store");
++    /* The default publication validates the fraction. */
++    setup();
++    { GeometryResult bad={{0,0,0},{0,0,0},2.0f,0,0};
++      r=scene_publish(&bus,OUT,OBJECT,&bad); }
++    expect("publication: rejects fraction 2.0", r==0 && get(OUT)==0xdeadbeefu, "no store");
++
++    /* Object frame: rows at +10/+1C/+28, position at +34, MULA/MADDA/MADD. */
++    setup();
++    { float rot[3][3]={{0,0,-1},{0,1,0},{1,0,0}}, pos[3]={10,20,30};
++      object_at(OBJECT,rot,pos); }
++    script.steps=1;
++    budget=16; scene_query(&bus,MANAGER,0xf,(float[]){11,21,31},(float[]){13,18,34},OUT,&budget,&hooks);
++    expect("object frame", script.narrow==1 && script.local_start[0][0]==-1 &&
++           script.local_start[0][1]==1 && script.local_start[0][2]==1 &&
++           script.local_end[0][0]==-4 && script.local_end[0][1]==-2 && script.local_end[0][2]==3,
++           "start (-1,1,1), end (-4,-2,3) for a 90 degree row basis and (10,20,30)");
++    setup();
++    { float m[3][3]={{0.5f,0.25f,0.125f},{0.5f,0.25f,0.125f},{0.5f,0.25f,0.125f}}, pos[3]={0,0,0};
++      object_at(OBJECT,m,pos); }
++    script.steps=1;
++    budget=16; scene_query(&bus,MANAGER,0xf,(float[]){1,1,1},(float[]){2,2,2},OUT,&budget,&hooks);
++    expect("object frame rounding", script.local_start[0][0]==0.875f && script.local_end[0][0]==1.75f,
++           "0.5+0.25+0.125 = 0.875 exactly");
++
++    /* 002BF1F4..2A0: end components within 1e-5 of start become start. */
++    setup();
++    script.steps=1;
++    budget=16; scene_query(&bus,MANAGER,0xf,(float[]){1,2,3},(float[]){1.000001f,7,8},OUT,&budget,&hooks);
++    expect("end snap", script.local_end[0][0]==1 && script.local_end[0][1]==7 && script.local_end[0][2]==8,
++           "x snapped, y and z kept");
++
++    /* 002B82D8 clears four manager halfwords; 002BF2C0/2C4 reset the output. */
++    setup();
++    puth(MANAGER+0x78,1); puth(MANAGER+0x62,2); puth(MANAGER+0x44,3); puth(MANAGER+0x18,4);
++    budget=16; scene_query(&bus,MANAGER,0xf,(float[]){0,0,0},(float[]){1,1,1},OUT,&budget,&hooks);
++    expect("state clears", get(MANAGER+0x78)==0 && (get(MANAGER+0x60)>>16)==0 &&
++           (get(MANAGER+0x44)&0xffff)==0 && (get(MANAGER+0x18)&0xffff)==0,
++           "manager +78 +62 +44 +18 cleared");
++
++    printf("%s: %u checks, %u failures\n", failures ? "FAIL" : "PASS", 27u, failures);
++}
++
++/* --differential: name qmask start(3) end(3) budget nmem (addr:word)* nsteps (accept:frac)*
++   then four lists of "mask count object..." (see check_scene_query.py) */
++static char *token(char **p) { /* NUL-terminates one token and advances past it */
++    while (**p==' ' || **p=='\t' || **p=='\n') (*p)++;
++    if (!**p) return 0;
++    char *t=*p;
++    while (**p && **p!=' ' && **p!='\t' && **p!='\n') (*p)++;
++    if (**p) *(*p)++=0;
++    return t;
++}
++static uint32_t number(char **p, unsigned base) {
++    char *t=token(p);
++    return t ? (uint32_t)strtoul(t,0,base) : 0;
++}
++static void differential(void) {
++    static char line[65536];
++    while (fgets(line,sizeof line,stdin)) {
++        char *p=line, *t;
++        uint32_t qmask, budget, start[3], end[3], nmem, nsteps, i, k;
++        SceneQueryHooks h=hooks;
++        float s[3], e[3];
++        int r;
++        memset(ram,0,sizeof ram);
++        reset();
++        if (!(t=token(&p)) || !*t) continue;
++        qmask=number(&p,16);
++        for (i=0; i<3; i++) start[i]=number(&p,16);
++        for (i=0; i<3; i++) end[i]=number(&p,16);
++        budget=number(&p,10);
++        nmem=number(&p,10);
++        for (i=0; i<nmem; i++) {
++            char *pair=token(&p), *colon=strchr(pair,':');
++            *colon=0;
++            put((uint32_t)strtoul(pair,0,16),(uint32_t)strtoul(colon+1,0,16));
++        }
++        nsteps=number(&p,10);
++        for (i=0; i<nsteps && i<64; i++) {
++            char *pair=token(&p), *colon=strchr(pair,':');
++            *colon=0;
++            script.step[i].accept=(uint32_t)strtoul(pair,0,10);
++            script.step[i].fraction=(uint32_t)strtoul(colon+1,0,16);
++        }
++        script.steps=nsteps;
++        for (i=0; i<4; i++) { /* four lists: mask, count, object addresses */
++            uint32_t k, n;
++            script.mask[i]=number(&p,16);
++            n=script.count[i]=(uint32_t)strtoul(token(&p),0,10);
++            for (k=0; k<n && k<16; k++) script.object[i][k]=number(&p,16);
++        }
++        for (i=0; i<3; i++) { s[i]=float_of(start[i]); e[i]=float_of(end[i]); }
++        (void)h;
++        r=scene_query(&bus,MANAGER,qmask,s,e,OUT,&budget,&hooks);
++        printf("%d %x %x %u %u",r,get(OUT),get(OUT+0x1c),script.narrow,script.notify);
++        for (i=0; i<script.notify && i<64; i++)
++            printf(" %x:%x",script.notified[i][0],script.notified[i][1]);
++        for (i=0; i<script.narrow && i<64; i++) { /* limit, then the object-frame segment words */
++            printf(" %x",script.limits[i]);
++            for (k=0; k<3; k++) printf(".%x",bits_of(script.local_start[i][k]));
++            for (k=0; k<3; k++) printf(".%x",bits_of(script.local_end[i][k]));
++        }
++        printf("\n");
++    }
++}
++
++int main(int argc, char **argv) {
++    if (argc>1 && !strcmp(argv[1],"--differential")) { differential(); return 0; }
++    run_cases();
++    return failures!=0;
++}
+diff -ruN a/tools/validate_query.ps1 b/tools/validate_query.ps1
+--- a/tools/validate_query.ps1	2026-12-29 02:31:10.349469049 +0800
++++ b/tools/validate_query.ps1	2026-12-29 02:31:44.183477843 +0800
+@@ -2,7 +2,7 @@
+ if (!$Zig) { $Zig="$env:TEMP\opencode\zig-x86_64-windows-0.14.1\zig.exe" }
+ $flags=@('-std=c11','-O2','-Wall','-Wextra','-Werror','-ffp-contract=off')
+ $sources=@('native/update.c','native/grid.c','native/simulation.c',
+-           'native/lifecycle.c','native/runtime.c','tools/query_test.c')
++           'native/lifecycle.c','native/runtime.c','native/geometry.c','tools/query_test.c')
+ & $Zig cc @flags @sources -o analysis/query-test.exe
+ if ($LASTEXITCODE) { throw 'Query fixture compilation failed' }
+ & analysis/query-test.exe analysis/stage2.bin
+diff -ruN a/tools/validate_scene_query.ps1 b/tools/validate_scene_query.ps1
+--- a/tools/validate_scene_query.ps1	1970-01-01 08:00:00.000000000 +0800
++++ b/tools/validate_scene_query.ps1	2026-12-29 02:31:44.183477843 +0800
+@@ -0,0 +1,32 @@
++param([string]$Zig="$env:TEMP\opencode\zig-x86_64-windows-0.14.1\zig.exe")
++$ErrorActionPreference='Stop'
++if (!(Test-Path $Zig)) { throw 'Pass -Zig with the path to zig.exe (tested with 0.14.1)' }
++Push-Location "$PSScriptRoot\.."
++try {
++    # tools/scene_query_test.c includes native/geometry.c directly; only the
++    # Android object and library are built from the engine source.
++    $flags=@('-std=c11','-O2','-Wall','-Wextra','-Werror','-ffp-contract=off')
++    & $Zig cc @flags -target aarch64-linux-android -ffreestanding -fPIC -nostdlib `
++        -c native/geometry.c -o analysis/geometry-arm64.o
++    if ($LASTEXITCODE) { throw 'Android geometry compilation failed' }
++    $obj=[IO.File]::ReadAllBytes("$PWD\analysis\geometry-arm64.o")
++    if ([BitConverter]::ToUInt32($obj,0) -ne 0x464c457f -or $obj[4] -ne 2 -or $obj[5] -ne 1 `
++        -or [BitConverter]::ToUInt16($obj,16) -ne 1 -or [BitConverter]::ToUInt16($obj,18) -ne 183) {
++        throw 'Expected an AArch64 ELF64 relocatable object'
++    }
++    & $Zig cc -target aarch64-linux-android -nostdlib -shared '-Wl,--no-undefined' `
++        '-Wl,-z,max-page-size=16384' analysis/geometry-arm64.o -o analysis/libgeometry-scene.so
++    if ($LASTEXITCODE) { throw 'Android geometry library link failed' }
++    $lib=[IO.File]::ReadAllBytes("$PWD\analysis\libgeometry-scene.so")
++    if ([BitConverter]::ToUInt32($lib,0) -ne 0x464c457f -or $lib[4] -ne 2 -or $lib[5] -ne 1 `
++        -or [BitConverter]::ToUInt16($lib,16) -ne 3 -or [BitConverter]::ToUInt16($lib,18) -ne 183) {
++        throw 'Expected an AArch64 ELF64 shared library'
++    }
++    Write-Output 'PASS Android ARM64 scene query object linked with no undefined symbols'
++    & $Zig cc @flags tools/scene_query_test.c -o analysis/scene-query-test.exe
++    if ($LASTEXITCODE) { throw 'Scene query fixture failed to build' }
++    & analysis/scene-query-test.exe
++    if ($LASTEXITCODE) { throw "Scene query fixture failed: $LASTEXITCODE" }
++    py -3 -B tools/check_scene_query.py
++    if ($LASTEXITCODE) { throw 'Scene query differential failed' }
++} finally { Pop-Location }

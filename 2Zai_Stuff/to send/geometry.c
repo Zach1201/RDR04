@@ -1,0 +1,424 @@
+#include "update.h"
+#include <float.h>
+
+typedef union { uint32_t u; float f; } Scalar;
+
+static int valid_float(float x) {
+    return x >= -FLT_MAX && x <= FLT_MAX;
+}
+
+/* 002B1438 followed, only for an inside start, by 002B1CE0.
+   The caller still needs the separate outside-start path at 002ACBA4. */
+int geometry_start_leaf(const UpdateBus *bus, uint32_t node, const float point[3],
+                        uint32_t *budget, uint32_t *leaf) {
+    if (!bus || !bus->load || !point || !budget || !leaf || leaf == budget) return -1;
+    for (unsigned i=0; i<3; ++i)
+        if (!valid_float(point[i])) return -1;
+    int root = 1;
+    while (*budget) {
+        if (!node || (node & 3) || node > UINT32_MAX-31) return -1;
+        --*budget;
+        Scalar box[6];
+        for (unsigned i=0; i<6; ++i)
+            if (!bus->load(bus->state,node+4*i,4,&box[i].u) || !valid_float(box[i].f))
+                return -1;
+        int outside = 0;
+        for (unsigned i=0; i<3; ++i) {
+            if (box[i].f > box[i+3].f) return -1;
+            if (point[i] < box[i].f || box[i+3].f < point[i]) outside = 1;
+        }
+        /* Fail closed for inconsistent child bounds. */
+        if (outside) return root ? 0 : -1;
+        uint32_t children;
+        if (!bus->load(bus->state,node+0x18,4,&children)) return -1;
+        if (!children) {
+            *leaf = node;
+            return 1;
+        }
+        if ((children & 3) || children > UINT32_MAX-255) return -1;
+        unsigned index = 0;
+        for (unsigned i=0; i<3; ++i) {
+            float mid = (box[i].f + box[i+3].f)*0.5f;
+            Scalar diff = {.f = mid-point[i]};
+            if (!valid_float(diff.f)) return -1;
+            index |= (diff.u >> 31) << i;
+        }
+        node = children + index*32;
+        root = 0;
+    }
+    return -1;
+}
+
+int geometry_leaf_entries(const UpdateBus *bus, uint32_t node,
+                          const float start[3], const float end[3],
+                          uint16_t *out_indices, uint16_t capacity,
+                          uint16_t *out_count) {
+    uint32_t child, table, raw;
+    float lower[3], upper[3];
+    uint16_t count;
+    uint16_t decoded[0x1000];
+    int status;
+    GeometryBoxHit hit;
+    if (!bus || !bus->load || !start || !end || !out_count ||
+        (!out_indices && capacity) || !node || (node & 3) ||
+        node > UINT32_MAX-0x20 || out_count == out_indices)
+        return -1;
+    for (unsigned i=0; i<3; ++i)
+        if (!valid_float(start[i]) || !valid_float(end[i])) return -1;
+    if (!bus->load(bus->state,node+0x18,4,&child) ||
+        !bus->load(bus->state,node+0x1c,4,&table))
+        return -1;
+    if (child) return 0;
+    if (!table || (table & 3) || table > UINT32_MAX-0x1a) return -1;
+    for (unsigned i=0; i<3; ++i) {
+        Scalar scalar;
+        if (!bus->load(bus->state,table+4*i,4,&raw)) return -1;
+        scalar.u=raw;
+        lower[i]=scalar.f;
+        if (!valid_float(lower[i])) return -1;
+        if (!bus->load(bus->state,table+0xc+4*i,4,&raw)) return -1;
+        scalar.u=raw;
+        upper[i]=scalar.f;
+        if (!valid_float(upper[i]) || lower[i]>upper[i]) return -1;
+    }
+    if (!bus->load(bus->state,table+0x18,2,&raw)) return -1;
+    count=(uint16_t)raw;
+    if (!count) return 0;
+    if (!out_indices || count>capacity || count>0x1000 ||
+        table > UINT32_MAX-(0x1a+2u*(uint32_t)count)) return -1;
+    status=geometry_segment_box(lower,upper,start,end,&hit);
+    if (status<0) return -1;
+    if (!status) return 0;
+    for (uint32_t i=0; i<count; ++i) {
+        if (!bus->load(bus->state,table+0x1a+2*i,2,&raw)) return -1;
+        decoded[i]=(uint16_t)raw;
+    }
+    for (uint32_t i=0; i<count; ++i) out_indices[i]=decoded[i];
+    *out_count=count;
+    return 1;
+}
+
+int geometry_segment_box(const float lower[3], const float upper[3],
+                         const float start[3], const float end[3],
+                         GeometryBoxHit *out) {
+    float entry=0.0f, exit=1.0f;
+    if (!lower || !upper || !start || !end || !out) return -1;
+    for (unsigned i=0; i<3; ++i) {
+        float delta, inverse, a, b;
+        if (!valid_float(lower[i]) || !valid_float(upper[i]) ||
+            !valid_float(start[i]) || !valid_float(end[i]) ||
+            lower[i]>upper[i]) return -1;
+        delta=end[i]-start[i];
+        if (!valid_float(delta)) return -1;
+        if (delta==0.0f) {
+            if (start[i]<lower[i] || start[i]>upper[i]) return 0;
+            continue;
+        }
+        /* 002B1760 uses div.s 1/delta followed by mul.s for both
+           slab endpoints, rather than a direct divide. */
+        inverse=1.0f/delta;
+        a=(lower[i]-start[i])*inverse;
+        b=(upper[i]-start[i])*inverse;
+        if (!valid_float(a) || !valid_float(b)) return -1;
+        if (a>b) {
+            float swap=a;
+            a=b;
+            b=swap;
+        }
+        if (a>entry) entry=a;
+        if (b<exit) exit=b;
+        if (!valid_float(entry) || !valid_float(exit)) return -1;
+        if (entry>exit) return 0;
+    }
+    if (entry<0.0f) entry=0.0f;
+    if (exit>1.0f) exit=1.0f;
+    if (entry>exit) return 0;
+    GeometryBoxHit result={entry,exit,{0,0,0}};
+    for (unsigned i=0; i<3; ++i) {
+        result.point[i]=start[i]+(end[i]-start[i])*entry;
+        if (!valid_float(result.point[i])) return -1;
+    }
+    *out=result;
+    return 1;
+}
+
+int geometry_broadphase(const UpdateBus *bus, uint32_t manager,
+                        uint32_t groups, uint32_t mask, uint32_t *budget,
+                        const BroadphaseHooks *hooks, uint32_t *visited) {
+    static const struct {
+        uint32_t bit;
+        unsigned head;
+        uint32_t slot;
+        BroadphaseSource source;
+    } stages[] = {
+        {0x02,0,0xA8,BROADPHASE_RECORD_HEAD0},
+        {0x02,3,0xA8,BROADPHASE_RECORD_HEAD6},
+        {0x04,1,0xAC,BROADPHASE_ARRAY_44},
+        {0x08,2,0xB0,BROADPHASE_ARRAY_54},
+        {0x01,4,0xB0,BROADPHASE_ARRAY_20}
+    };
+    uint32_t count=0;
+    if (!bus || !bus->state || !budget || !visited || !hooks ||
+        !hooks->descriptor || !hooks->visit || !hooks->predicate ||
+        !hooks->post || groups>65535 || (mask & ~0x0fu))
+        return -1;
+    for (uint32_t group=0; group<groups; ++group) {
+        uint16_t heads[5];
+        if (hooks->descriptor(bus->state,manager,group,heads)!=1) return -1;
+        for (unsigned stage=0; stage<sizeof(stages)/sizeof(stages[0]); ++stage) {
+            uint16_t index;
+            if (!(mask & stages[stage].bit)) continue;
+            index=heads[stages[stage].head];
+            while (index!=UINT16_MAX) {
+                uint32_t object;
+                uint16_t next, quantized;
+                int status;
+                if (!*budget) return -1;
+                --*budget;
+                status=hooks->visit(bus->state,manager,stages[stage].source,
+                                    index,&object,&next,&quantized);
+                if (status!=1 || !object || (object&3)) return -1;
+                status=hooks->predicate(bus->state,manager,object);
+                if (status<0 || status>1) return -1;
+                if (status &&
+                    hooks->post(bus->state,manager,object,stages[stage].slot,
+                                quantized)!=1) return -1;
+                if (count==UINT32_MAX) return -1;
+                ++count;
+                index=next;
+            }
+        }
+    }
+    *visited=count;
+    return 1;
+}
+
+/* 001A28A4..001A295C after the final 0014D6E0 return. The vector
+   routine itself and the possible second triangle are external. */
+int geometry_face_result(const float start[3], const float end[3], const float face[3],
+                         float limit, uint32_t code, float scalar, float t,
+                         GeometryResult *out) {
+    if (!out || !start || !end || !face || !valid_float(limit)) return -1;
+    if (code) {
+        switch (code) {
+            case 1: case 2: case 3: case 5: case 9: case 10: return 0;
+            default: return -1;
+        }
+    }
+    if (!valid_float(t) || !valid_float(scalar) || t < 0 || t > 1) return -1;
+    if (limit < t) return 0;
+    GeometryResult result;
+    for (unsigned i=0; i<3; ++i) {
+        if (!valid_float(start[i]) || !valid_float(end[i]) || !valid_float(face[i])) return -1;
+        float delta = end[i] - start[i];
+        result.point[i] = start[i] + delta*t;
+        if (!valid_float(result.point[i])) return -1;
+        result.vector[i] = face[i];
+    }
+    result.fraction = t;
+    result.scalar = -scalar;
+    result.flag = 1;
+    *out = result;
+    return 1;
+}
+
+/*
+ * Host-side equivalent of the scalar part of 0014D6E0.  Keep this separate
+ * from geometry_indexed_face: the latter deliberately accepts a scripted
+ * callback so that unresolved guest geometry cannot silently become a host
+ * guess.  This routine is suitable once a receiver has supplied a triangle.
+ */
+int geometry_segment_triangle(const float start[3], const float end[3],
+                              const float triangle[3][3], float *scalar,
+                              float *fraction) {
+    float edge1[3], edge2[3], direction[3], p[3], q[3];
+    float det, inv, u, v, t;
+    if (!start || !end || !triangle || !scalar || !fraction) return 2;
+    for (unsigned i=0; i<3; ++i) {
+        if (!valid_float(start[i]) || !valid_float(end[i])) return 2;
+        for (unsigned j=0; j<3; ++j)
+            if (!valid_float(triangle[i][j])) return 2;
+        direction[i]=end[i]-start[i];
+        edge1[i]=triangle[1][i]-triangle[0][i];
+        edge2[i]=triangle[2][i]-triangle[0][i];
+        if (!valid_float(direction[i]) || !valid_float(edge1[i]) ||
+            !valid_float(edge2[i])) return 2;
+    }
+    p[0]=direction[1]*edge2[2]-direction[2]*edge2[1];
+    p[1]=direction[2]*edge2[0]-direction[0]*edge2[2];
+    p[2]=direction[0]*edge2[1]-direction[1]*edge2[0];
+    det=edge1[0]*p[0]+edge1[1]*p[1]+edge1[2]*p[2];
+    if (!valid_float(det) || det==0) return 2;
+    inv=1.0f/det;
+    q[0]=start[0]-triangle[0][0];
+    q[1]=start[1]-triangle[0][1];
+    q[2]=start[2]-triangle[0][2];
+    u=(q[0]*p[0]+q[1]*p[1]+q[2]*p[2])*inv;
+    if (!valid_float(u) || u<0 || u>1) return 1;
+    p[0]=q[1]*edge1[2]-q[2]*edge1[1];
+    p[1]=q[2]*edge1[0]-q[0]*edge1[2];
+    p[2]=q[0]*edge1[1]-q[1]*edge1[0];
+    v=(direction[0]*p[0]+direction[1]*p[1]+direction[2]*p[2])*inv;
+    if (!valid_float(v) || v<0 || u+v>1) return 1;
+    t=(edge2[0]*p[0]+edge2[1]*p[1]+edge2[2]*p[2])*inv;
+    if (!valid_float(t) || t<0 || t>1) return 1;
+    *fraction=t;
+    *scalar=-(edge1[0]*(edge2[1]*direction[2]-edge2[2]*direction[1]) +
+              edge1[1]*(edge2[2]*direction[0]-edge2[0]*direction[2]) +
+              edge1[2]*(edge2[0]*direction[1]-edge2[1]*direction[0]));
+    return valid_float(*scalar) ? 0 : 2;
+}
+
+/* ---- 002BF168 ---------------------------------------------------------- */
+#define SQ_READ(p,n,v) do { if (!bus->load(bus->state,(p),(n),&(v))) return -1; } while (0)
+#define SQ_FLOAT(p,v) do { Scalar s_; \
+    if (!bus->load(bus->state,(p),4,&s_.u) || !valid_float(s_.f)) return -1; \
+    (v)=s_.f; } while (0)
+#define SQ_STORE(p,v) do { if (!bus->store_word(bus->state,(p),(v))) return -1; } while (0)
+
+static int scene_span(uint32_t p, uint32_t size) {
+    return p && !(p&3) && p <= UINT32_MAX-(size-1);
+}
+
+int geometry_indexed_face(const UpdateBus *bus, uint32_t face, uint32_t vertices,
+                          uint32_t vertex_count, const float start[3], const float end[3],
+                          float limit, TriangleTest test, GeometryResult *out) {
+    float normal[3], triangle[3][3];
+    if (!bus || !bus->load || !test || !out || !start || !end ||
+        !valid_float(limit) || limit<0 || !scene_span(face,32) ||
+        !vertex_count || vertex_count>65536 || !scene_span(vertices,12*vertex_count))
+        return -1;
+    for (unsigned i=0;i<3;i++) {
+        if (!valid_float(start[i]) || !valid_float(end[i]) ||
+            !valid_float(end[i]-start[i])) return -1;
+        SQ_FLOAT(face+4*i,normal[i]);
+    }
+    /* 001A2844 tests ABC. Only high rejection codes reach the fourth
+       index at 001A285C. Zero there means the face has no second triangle. */
+    for (unsigned corner=0;corner<4;corner++) {
+        uint32_t index;
+        SQ_READ(face+0x10+2*corner,2,index);
+        if (corner==3 && !index) return 0;
+        if (index>=vertex_count) return -1;
+        for (unsigned j=0;j<3;j++)
+            SQ_FLOAT(vertices+12*index+4*j,triangle[corner<3 ? corner : 2][j]);
+        if (corner<2) continue;
+        float scalar=0, fraction=-1;
+        int code=test(bus->state,start,end,normal,(const float (*)[3])triangle,
+                      &scalar,&fraction);
+        if (corner==2 && (code==5 || code==9 || code==10)) {
+            for (unsigned j=0;j<3;j++) triangle[1][j]=triangle[2][j];
+            continue;
+        }
+        return geometry_face_result(start,end,normal,limit,(uint32_t)code,scalar,fraction,out);
+    }
+    return -1;
+}
+
+static float scene_local(const float row[3], const float rel[3]) {
+    float acc=row[0]*rel[0];
+    acc=acc+row[1]*rel[1];
+    return acc+row[2]*rel[2];
+}
+
+int scene_publish(const UpdateBus *bus, uint32_t out, uint32_t object,
+                  const GeometryResult *result) {
+    Scalar fraction, scalar, value[6];
+    if (!bus || !bus->store_word || !result || !scene_span(out,0x2c) || !object ||
+        !valid_float(result->fraction) || result->fraction<0 || result->fraction>1)
+        return 0;
+    fraction.f=result->fraction;
+    scalar.f=result->scalar;
+    if (!valid_float(scalar.f)) return 0;
+    for (unsigned i=0;i<3;i++) {
+        if (!valid_float(result->point[i]) || !valid_float(result->vector[i]))
+            return 0;
+        value[i].f=result->point[i];
+        value[i+3].f=result->vector[i];
+    }
+    /* 004729D8 writes the result area first; 00472A70 publishes the object
+       word only after the copy succeeds. +24 remains caller-owned. */
+    for (unsigned i=0;i<3;i++)
+        if (!bus->store_word(bus->state,out+4*i+4,value[i].u)) return 0;
+    for (unsigned i=0;i<3;i++)
+        if (!bus->store_word(bus->state,out+4*i+0x10,value[i+3].u)) return 0;
+    return bus->store_word(bus->state,out+0x1c,fraction.u) &&
+           bus->store_word(bus->state,out+0x20,scalar.u) &&
+           bus->store_word(bus->state,out+0x28,result->flag) &&
+           bus->store_word(bus->state,out,object);
+}
+
+int scene_query(const UpdateBus *bus, uint32_t manager, uint32_t mask,
+                const float start[3], const float end[3], uint32_t out,
+                uint32_t *budget, const SceneQueryHooks *hooks) {
+    const uint32_t clears[4]={0x4e,0x3e,0x2c,0x18};
+    const Scalar epsilon={0x3727c5acu};
+    float snapped[3], local_start[3], local_end[3];
+    uint32_t published=0;
+    if (!bus || !bus->load || !bus->store_word || !bus->store_small ||
+        !hooks || !budget || !start || !end || !hooks->prepare ||
+        !hooks->enumerate || !hooks->narrow || !hooks->publish ||
+        !hooks->notify || !hooks->post || !hooks->finish) return -1;
+    if (!scene_span(manager,0x50) || !scene_span(out,0x20)) return -1;
+    for (unsigned i=0;i<3;i++) if (!valid_float(start[i]) || !valid_float(end[i])) return -1;
+    if (!*budget) return -1;
+    for (unsigned i=0;i<3;i++) {
+        Scalar delta={.f=end[i]-start[i]};
+        if (!valid_float(delta.f)) return -1;
+        delta.u&=0x7fffffffu;
+        snapped[i]=(end[i]==start[i] || delta.f<epsilon.f) ? start[i] : end[i];
+    }
+    for (unsigned i=0;i<4;i++)
+        if (!bus->store_small(bus->state,manager+clears[i],2,0)) return -1;
+    SQ_STORE(out,0);
+    SQ_STORE(out+0x1c,0x40000000u);
+    if (!hooks->prepare(bus->state,manager,start,snapped)) return -1;
+    for (;;) {
+        float rows[3][3], position[3], limit;
+        SceneCandidate candidate={0};
+        GeometryResult result={{0,0,0},{0,0,0},0,0,0};
+        uint32_t parent,receiver;
+        int status;
+        if (!*budget) return -1;
+        --*budget;
+        uint32_t remaining=*budget;
+        status=hooks->enumerate(bus->state,manager,mask,budget,&candidate);
+        if (*budget>remaining || status<0 || status>1) return -1;
+        if (!status) break;
+        if (!scene_span(candidate.object,0x40)) return -1;
+        SQ_READ(candidate.object+4,4,parent);
+        if (!scene_span(parent,16)) return -1;
+        SQ_READ(parent+12,4,receiver);
+        if (!receiver || (receiver&3)) return -1;
+        for (unsigned i=0;i<3;i++)
+            for (unsigned j=0;j<3;j++)
+                SQ_FLOAT(candidate.object+0x10+12*i+4*j,rows[i][j]);
+        for (unsigned i=0;i<3;i++) SQ_FLOAT(candidate.object+0x34+4*i,position[i]);
+        for (unsigned i=0;i<3;i++) {
+            float rel_start[3],rel_end[3];
+            for (unsigned j=0;j<3;j++) {
+                rel_start[j]=start[j]-position[j];
+                rel_end[j]=snapped[j]-position[j];
+            }
+            local_start[i]=scene_local(rows[i],rel_start);
+            local_end[i]=scene_local(rows[i],rel_end);
+            if (!valid_float(local_start[i]) || !valid_float(local_end[i])) return -1;
+        }
+        SQ_FLOAT(out+0x1c,limit);
+        if (limit<0) return -1;
+        result.fraction=limit;
+        status=hooks->narrow(bus->state,candidate.object,receiver,
+                             local_start,local_end,limit,&result);
+        if (status<0 || status>1) return -1;
+        if (!status) continue;
+        if (!valid_float(result.fraction) || result.fraction<0 ||
+            result.fraction>1 || result.fraction>limit) return -1;
+        if (!hooks->publish(bus->state,out,candidate.object,&result)) return -1;
+        if (!hooks->notify(bus->state,manager,candidate.list,candidate.index)) return -1;
+    }
+    SQ_READ(out,4,published);
+    if (published && !hooks->post(bus->state,out,published)) return -1;
+    if (!hooks->finish(bus->state,manager)) return -1;
+    SQ_READ(out,4,published);
+    return published!=0;
+}

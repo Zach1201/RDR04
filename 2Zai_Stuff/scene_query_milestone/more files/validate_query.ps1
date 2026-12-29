@@ -1,0 +1,9 @@
+$ErrorActionPreference='Stop'
+if (!$Zig) { $Zig="$env:TEMP\opencode\zig-x86_64-windows-0.14.1\zig.exe" }
+$flags=@('-std=c11','-O2','-Wall','-Wextra','-Werror','-ffp-contract=off')
+$sources=@('native/update.c','native/grid.c','native/simulation.c',
+           'native/lifecycle.c','native/runtime.c','native/geometry.c','tools/query_test.c')
+& $Zig cc @flags @sources -o analysis/query-test.exe
+if ($LASTEXITCODE) { throw 'Query fixture compilation failed' }
+& analysis/query-test.exe analysis/stage2.bin
+if ($LASTEXITCODE) { throw "Query fixture failed: $LASTEXITCODE" }
