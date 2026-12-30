@@ -1,0 +1,15 @@
+/analysis/
+*.iso
+*.zip
+**/bin/
+**/obj/
+**/__pycache__/
+/PCSX2_PS2EMULATOR/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.o
+*.a
+*.so
+*.apk
