@@ -1,0 +1,5 @@
+/* Only fixture entry points are called directly by the ARM64 bridge. */
+VERSION {
+    global: probe_*;
+    local: *;
+};

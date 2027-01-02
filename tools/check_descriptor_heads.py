@@ -96,25 +96,14 @@ def _category_report(counts):
         for key, value in counts.items()}
 
 
-def audit(path):
-    """Audit a file and return an aggregate report without retaining its rows."""
-    path = Path(path)
-    category_counts = {key: {"observations": 0, "populated": 0} for key in CATEGORIES}
-    focused = {name: {"head_offset": category, "pool_base_offset": pool,
-                      "observations": 0, "populated": 0, "values": [],
-                      "state": "unobserved"}
-               for name, (category, pool) in FOCUSED_MANAGER_CATEGORIES.items()}
-    if not path.exists():
-        return {"status": "unobserved", "source": "absent", "snapshots": 0, "groups": 0,
-                "categories": _category_report(category_counts),
-                "manager_categories": focused}
+def iter_snapshots(path):
+    """Stream validated snapshots under the same budgets for every audit."""
     if not path.is_file():
         raise AuditError(f"not a regular file: {path}")
     if path.stat().st_size > MAX_FILE_BYTES:
         raise AuditError(f"file exceeds {MAX_FILE_BYTES} byte limit")
 
-    snapshots = total_groups = lines = consumed = 0
-    seen = {name: set() for name in focused}
+    lines = consumed = 0
     with path.open("rb") as source:
         while True:
             raw = source.readline(MAX_LINE_BYTES + 1)
@@ -137,30 +126,47 @@ def audit(path):
                                       AuditError(f"invalid JSON constant {value}")))
             except (ValueError, RecursionError) as exc:
                 raise AuditError(f"line {lines}: invalid UTF-8 JSON: {exc}") from exc
-            item = validate_snapshot(item, lines)
-            snapshots += 1
-            total_groups += len(item["groups"])
-            for group in item["groups"]:
-                for category in CATEGORIES:
-                    value = group["heads"][category]
-                    counts = category_counts[category]
-                    counts["observations"] += 1
-                    if value != EMPTY_HEAD:
-                        counts["populated"] += 1
-                for name, (category, _pool) in FOCUSED_MANAGER_CATEGORIES.items():
-                    value = group["heads"][category]
-                    summary = focused[name]
-                    summary["observations"] += 1
-                    if value != EMPTY_HEAD:
-                        summary["populated"] += 1
-                        if value not in seen[name]:
-                            seen[name].add(value)
-                            summary["values"].append(value)
+            yield validate_snapshot(item, lines)
+
+
+def audit(path):
+    """Audit a file and return an aggregate report without retaining its rows."""
+    path = Path(path)
+    category_counts = {key: {"observations": 0, "populated": 0} for key in CATEGORIES}
+    focused = {name: {"head_offset": category, "pool_base_offset": pool,
+                      "observations": 0, "populated": 0, "values": [],
+                      "state": "unobserved"}
+               for name, (category, pool) in FOCUSED_MANAGER_CATEGORIES.items()}
+    if not path.exists():
+        return {"status": "unobserved", "source": "absent", "snapshots": 0, "groups": 0,
+                "categories": _category_report(category_counts),
+                "manager_categories": focused}
+    snapshots = total_groups = 0
+    seen = {name: set() for name in focused}
+    for item in iter_snapshots(path):
+        snapshots += 1
+        total_groups += len(item["groups"])
+        for group in item["groups"]:
+            for category in CATEGORIES:
+                value = group["heads"][category]
+                counts = category_counts[category]
+                counts["observations"] += 1
+                if value != EMPTY_HEAD:
+                    counts["populated"] += 1
+            for name, (category, _pool) in FOCUSED_MANAGER_CATEGORIES.items():
+                value = group["heads"][category]
+                summary = focused[name]
+                summary["observations"] += 1
+                if value != EMPTY_HEAD:
+                    summary["populated"] += 1
+                    if value not in seen[name]:
+                        seen[name].add(value)
+                        summary["values"].append(value)
 
     for name, summary in focused.items():
         summary["state"] = ("unobserved" if not summary["observations"] else
                              "populated" if summary["populated"] else "empty")
-    source_state = "empty_file" if not lines else "present"
+    source_state = "empty_file" if not snapshots else "present"
     return {"status": "observed" if total_groups else "unobserved",
             "source": source_state, "snapshots": snapshots, "groups": total_groups,
             "categories": _category_report(category_counts),
@@ -171,9 +177,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", nargs="?", type=Path, default=Path("descriptor_heads.jsonl"),
                         help="optional JSONL capture (default: ./descriptor_heads.jsonl)")
+    parser.add_argument("--require-observed", action="store_true",
+                        help="fail if no mapped groups were sampled, even in a nonempty file")
     args = parser.parse_args(argv)
     try:
         report = audit(args.path)
+        if args.require_observed and report["status"] != "observed":
+            raise AuditError("no mapped groups observed")
     except (OSError, AuditError) as exc:
         print(f"descriptor-head audit failed: {exc}", file=sys.stderr)
         return 2

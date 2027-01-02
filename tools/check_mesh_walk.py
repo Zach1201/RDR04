@@ -58,19 +58,19 @@ def run(invoke):
         j = 3*i
         mem.words(faces+32*i, [0, bits(1), 0, 0, j | ((j+1) << 16), j+2, 0, 0])
 
-    def leaf(index, low, high, entries):
+    def leaf(index, low, high, entries, *, count=None):
         table = 0xf00400 + 64*index
         bounds = [bits(v) for v in (-4, low, -4, 0, high, 0)]
         mem.words(children+32*index, bounds+[0, table])
         mem.words(table, bounds)
-        mem.write(table+0x18, 2, len(entries))
+        mem.write(table+0x18, 2, len(entries) if count is None else count)
         for i, face in enumerate(entries):
             mem.write(table+0x1a+2*i, 2, face)
 
     def case(name, upper, lower, want, *, hit=None, limit=1, budget=64,
-             end=-2, bias=0.125):
-        leaf(2, 0, 4, upper)
-        leaf(0, -4, 0, lower)
+             end=-2, bias=0.125, upper_count=None, lower_count=None):
+        leaf(2, 0, 4, upper, count=upper_count)
+        leaf(0, -4, 0, lower, count=lower_count)
         blob = sparse_blob(mem)
         packet = pack("<4I8f", receiver, len(heights), 3*len(heights), budget,
                       -1, 2, -1, -1, end, -1, limit, bias)
@@ -101,5 +101,12 @@ def run(invoke):
     case("duplicate shortcut", [1], [1], 1, end=-6, budget=6, hit=(1,1,1))
     case("no duplicate requires walker", [1], [0], -1, end=-6, budget=6)
     case("retain on walker zero", [1], [0], 1, end=-6, budget=7, hit=(1,2,0))
+    # Independent exact/one-short boundary for a fresh nearer lower-leaf hit.
+    case("fresh entry budget exact", [1], [1, 3], 1, budget=7, hit=(3,2,1))
+    case("fresh entry budget one short", [1], [1, 3], -1, budget=6)
+    # The repeated face is charged as a lower-leaf entry, and its duplicate
+    # callback permits the accepted-point shortcut with exactly six units.
+    case("duplicate shortcut one short", [1], [1], -1, end=-6, budget=5)
+    case("malformed leaf count", [1], [1], -1, budget=129, upper_count=129)
     case("repeat cancels earlier hit", [1], [1], 0, bias=-0.125)
-    print("PASS mesh walk: two octants, duplicates, ties, limits and atomic failures")
+    print("PASS mesh walk: two octants, duplicates, ties, limits, budget boundaries and atomic failures")

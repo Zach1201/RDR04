@@ -36,6 +36,8 @@ def load(cpu, library="libasset-check.so"):
             cpu.mem_write(BASE+addr,seg.data())
         dyn = elf.get_section_by_name(".dynsym")
         symbols = {s.name:BASE+s["st_value"] for s in dyn.iter_symbols() if s["st_value"]}
+        exports = {s.name:BASE+s["st_value"] for s in dyn.iter_symbols()
+                   if s["st_value"] and s["st_info"]["bind"] == "STB_GLOBAL"}
         for section in elf.iter_sections():
             if section["sh_type"]!="SHT_RELA":
                 continue
@@ -43,7 +45,7 @@ def load(cpu, library="libasset-check.so"):
                 check(rel["r_info_type"]==1026, "expected local AArch64 JUMP_SLOT")
                 name = dyn.get_symbol(rel["r_info_sym"]).name
                 cpu.mem_write(BASE+rel["r_offset"],struct.pack("<Q",symbols[name]))
-    return symbols
+    return exports
 
 
 def run(iso):
@@ -103,6 +105,39 @@ def run(iso):
             check(cpu.mem_read(output,size)==expected,"ARM resource mismatch")
             tested += 1
     print(f"PASS emulated Android ARM64 asset library: {tested} indexed loads matched Python")
+    if "--boot" in sys.argv:
+        # Exercise the entry stores on ARM64 using the independently decoded
+        # local image. The full loader instruction comparison runs on Windows.
+        image=(ROOT/"analysis/stage2.bin").read_bytes()
+        check(len(image)==4497384,"boot image length")
+        src,guest,capacity=DATA+0x500000,DATA+0xa00000,0x840000
+        cpu.mem_map(src,0x500000,3)
+        cpu.mem_map(guest,capacity,3)
+        cpu.mem_write(src,image)
+        cpu.mem_write(path,struct.pack("<QIIII",src,len(image),0x100000,0x100008,0))
+        cpu.mem_write(guest,b"\xa5"*capacity)
+        cpu.mem_write(archive,b"\xcd"*32)
+        check(call("prepare_boot_memory",path,guest,0x7a26df,archive)==0 and
+              cpu.mem_read(archive,32)==b"\xcd"*32 and cpu.mem_read(guest,capacity)==b"\xa5"*capacity,
+              "ARM short boot buffer")
+        expected_request=struct.pack("<8I",0x100184,60,0x551ff0,0x551ff0,
+                                     0x1f60000,0x20000,0x54a000,0x1001f8)
+        check(call("prepare_boot_memory",path,guest,capacity,archive)==1 and
+              cpu.mem_read(archive,32)==expected_request,"ARM SetupThread arguments")
+        check(call("boot_setupthread_request_valid",archive)==1,"ARM SetupThread boundary accepted")
+        for index in range(8):
+            original=struct.unpack_from("<I",expected_request,index*4)[0]
+            cpu.mem_write(archive+index*4,struct.pack("<I",original^1))
+            check(call("boot_setupthread_request_valid",archive)==0,
+                  f"ARM SetupThread boundary accepted corrupted word {index}")
+            cpu.mem_write(archive+index*4,struct.pack("<I",original))
+        expected=bytearray(b"\xa5"*capacity)
+        expected[0x100000:0x100000+len(image)]=image
+        expected[0x4f6d00:0x4f6d04]=bytes(4)
+        expected[0x54a000:0x7a26e0]=bytes(0x7a26e0-0x54a000)
+        check(cpu.mem_read(guest,capacity)==expected and cpu.mem_read(src,len(image))==image,
+              "ARM startup memory")
+        print("PASS emulated ARM64 stage-2 memory, short-buffer rejection and SetupThread boundary")
 
 
 if __name__ == "__main__":

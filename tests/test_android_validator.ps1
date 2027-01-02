@@ -27,7 +27,7 @@ function Reset-TestEnvironment {
     foreach ($name in @(
         'ANDROID_NDK_HOME', 'ANDROID_NDK_ROOT', 'ANDROID_PLATFORM', 'CMAKE', 'RDR_ANDROID_BUILD_DIR',
         'ANDROID_VALIDATOR_CMAKE_LOG', 'ANDROID_VALIDATOR_CMAKE_FAIL', 'ANDROID_VALIDATOR_OMIT_ARTIFACTS',
-        'ANDROID_VALIDATOR_AMBIGUOUS_ARTIFACT', 'ANDROID_VALIDATOR_ADB_LOG', 'ANDROID_VALIDATOR_ADB_FAIL_AT'
+        'ANDROID_VALIDATOR_AMBIGUOUS_ARTIFACT', 'ANDROID_VALIDATOR_ADB_LOG', 'ANDROID_VALIDATOR_ADB_FAIL_AT', 'CMAKE_GENERATOR'
     )) { Remove-Item "Env:$name" -ErrorAction SilentlyContinue }
     $env:ANDROID_VALIDATOR_CMAKE_LOG = $cmakeLog
     $env:ANDROID_VALIDATOR_ADB_LOG = $adbLog
@@ -77,6 +77,9 @@ function Install-TestNdk([string]$Path) {
     New-Item -ItemType Directory -Path (Split-Path -Parent (Join-Path $Path 'build\cmake\android.toolchain.cmake')) -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $fixtureNdk 'build\cmake\android.toolchain.cmake') `
         -Destination (Join-Path $Path 'build\cmake\android.toolchain.cmake') -Force
+    $makeDirectory = Join-Path $Path 'prebuilt\windows-x86_64\bin'
+    New-Item -ItemType Directory -Path $makeDirectory -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $makeDirectory 'make.exe'), 'fake make marker; never executed')
 }
 
 New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
@@ -99,6 +102,47 @@ Run-Test 'explicit NDK/CMake precedence and paths with spaces' {
     Assert-True ($calls[0] -contains '-DANDROID_PLATFORM=android-31') 'Explicit platform did not override the environment.'
     Assert-True ($calls[0] -contains "-B") 'Configure call was not logged as expected.'
     Assert-True ($calls[0][([Array]::IndexOf($calls[0], '-B') + 1)] -eq $buildDir) 'Build path with spaces was split or changed.'
+    Assert-True ($calls[1] -contains 'rdr_api_contract') 'The public API contract target was not included in the build.'
+}
+
+Run-Test 'Windows NDK make selected only for an unconfigured clean build' {
+    $result = Invoke-Validator @('-Ndk', $ndkExplicit, '-CMake', $fakeCMakeSpaced, '-BuildDir', $buildDir)
+    Assert-True $result.Success "Validator failed: $($result.Error)"
+    $configure = (Read-Log $cmakeLog)[0]
+    $ndkMake = Join-Path $ndkExplicit 'prebuilt\windows-x86_64\bin\make.exe'
+    if ($env:OS -eq 'Windows_NT') {
+        Assert-True (($configure -contains '-G') -and ($configure[([Array]::IndexOf($configure, '-G') + 1)] -eq 'MinGW Makefiles')) 'Clean Windows NDK build did not select MinGW Makefiles.'
+        Assert-True ($configure -contains "-DCMAKE_MAKE_PROGRAM=$ndkMake") 'NDK make.exe was not passed as CMAKE_MAKE_PROGRAM.'
+    } else {
+        Assert-True (!($configure -contains '-G')) 'A non-Windows build unexpectedly selected a Windows generator.'
+    }
+}
+
+Run-Test 'explicit generator is preserved over automatic Windows make selection' {
+    $result = Invoke-Validator @('-Ndk', $ndkExplicit, '-CMake', $fakeCMakeSpaced, '-BuildDir', $buildDir, '-Generator', 'Ninja')
+    Assert-True $result.Success "Validator failed: $($result.Error)"
+    $configure = (Read-Log $cmakeLog)[0]
+    Assert-True (($configure -contains '-G') -and ($configure[([Array]::IndexOf($configure, '-G') + 1)] -eq 'Ninja')) 'Explicit generator was not forwarded.'
+    Assert-True (!($configure -contains "-DCMAKE_MAKE_PROGRAM=$(Join-Path $ndkExplicit 'prebuilt\windows-x86_64\bin\make.exe')")) 'Automatic NDK make selection overrode the explicit generator.'
+}
+
+Run-Test 'CMAKE_GENERATOR environment selection is preserved' {
+    $env:CMAKE_GENERATOR = 'Ninja'
+    $result = Invoke-Validator @('-Ndk', $ndkExplicit, '-CMake', $fakeCMakeSpaced, '-BuildDir', $buildDir)
+    Assert-True $result.Success "Validator failed: $($result.Error)"
+    $configure = (Read-Log $cmakeLog)[0]
+    Assert-True (!($configure -contains '-G')) 'The environment-selected generator was overridden on the command line.'
+    Assert-True (!($configure -contains "-DCMAKE_MAKE_PROGRAM=$(Join-Path $ndkExplicit 'prebuilt\windows-x86_64\bin\make.exe')")) 'Automatic NDK make selection overrode CMAKE_GENERATOR.'
+}
+
+Run-Test 'configured build directory is not assigned an automatic generator' {
+    New-Item -ItemType Directory -Path $buildDir -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $buildDir 'CMakeCache.txt'), 'CMAKE_GENERATOR:INTERNAL=Visual Studio')
+    $result = Invoke-Validator @('-Ndk', $ndkExplicit, '-CMake', $fakeCMakeSpaced, '-BuildDir', $buildDir)
+    Assert-True $result.Success "Validator failed: $($result.Error)"
+    $configure = (Read-Log $cmakeLog)[0]
+    Assert-True (!($configure -contains '-G')) 'Configured build directory had its generator overridden.'
+    Assert-True (!($configure -contains "-DCMAKE_MAKE_PROGRAM=$(Join-Path $ndkExplicit 'prebuilt\windows-x86_64\bin\make.exe')")) 'Configured build directory had its make program overridden.'
 }
 
 Run-Test 'NDK_HOME and CMAKE environment precedence, then NDK_ROOT fallback' {
@@ -156,7 +200,7 @@ Run-Test 'build failure surfaced' {
 }
 
 Run-Test 'missing artifact rejected' {
-    $env:ANDROID_VALIDATOR_OMIT_ARTIFACTS = 'shared'
+    $env:ANDROID_VALIDATOR_OMIT_ARTIFACTS = 'contract'
     $result = Invoke-Validator @('-Ndk', $ndkExplicit, '-CMake', $fakeCMakeSpaced, '-BuildDir', $buildDir)
     Assert-True (!$result.Success -and $result.Error -match 'without all expected artifacts') 'Missing artifact was not reported.'
 }
@@ -180,21 +224,32 @@ Run-Test 'serial forwarded to every fake adb invocation' {
     $result = Invoke-Validator @('-Ndk', $ndkExplicit, '-CMake', $fakeCMakeSpaced, '-BuildDir', $buildDir, '-RunOnDevice', '-Adb', $fakeAdbSpaced, '-Serial', $serial)
     Assert-True $result.Success "Device opt-in fake run failed: $($result.Error)"
     $calls = @(Read-Log $adbLog)
-    Assert-True ($calls.Count -eq 7) "Expected 7 fake adb calls, received $($calls.Count)."
+    Assert-True ($calls.Count -eq 13) "Expected 13 fake adb calls, received $($calls.Count)."
+    $remote = $calls[0][-1]
+    Assert-True ($remote -match '^/data/local/tmp/rdr04-[a-f0-9]{32}$') 'Missing isolated run directory.'
+    Assert-True (($calls[4] -contains "$remote/rdr_api_contract") -and ($calls[6] -contains "$remote/rdr_api_contract")) 'The contract executable was not pushed and executed with fake adb.'
+    Assert-True (($calls[11] -contains "$remote/librdr_android.so") -and ($calls[12] -contains 'rmdir') -and ($calls[12][-1] -eq $remote)) 'Device files were not cleaned up.'
     foreach ($call in $calls) {
         Assert-True ($call.Count -ge 3 -and $call[0] -eq '-s' -and $call[1] -eq $serial) 'Serial was not forwarded to an adb invocation.'
     }
 }
 
 Run-Test 'simulated adb push and smoke execution failures surfaced' {
-    $env:ANDROID_VALIDATOR_ADB_FAIL_AT = '1'
+    $env:ANDROID_VALIDATOR_ADB_FAIL_AT = '2'
     $result = Invoke-Validator @('-Ndk', $ndkExplicit, '-CMake', $fakeCMakeSpaced, '-BuildDir', $buildDir, '-RunOnDevice', '-Adb', $fakeAdbSpaced, '-Serial', 'offline')
     Assert-True (!$result.Success -and $result.Error -match 'Could not push static-linked smoke executable') 'Simulated adb push failure was not surfaced.'
 
     Reset-TestEnvironment
-    $env:ANDROID_VALIDATOR_ADB_FAIL_AT = '3'
+    $env:ANDROID_VALIDATOR_ADB_FAIL_AT = '4'
     $result = Invoke-Validator @('-Ndk', $ndkExplicit, '-CMake', $fakeCMakeSpaced, '-BuildDir', $buildDir, '-RunOnDevice', '-Adb', $fakeAdbSpaced, '-Serial', 'offline')
     Assert-True (!$result.Success -and $result.Error -match 'static-linked public API smoke test failed') 'Simulated device smoke failure was not surfaced.'
+
+    Reset-TestEnvironment
+    $env:ANDROID_VALIDATOR_ADB_FAIL_AT = '7'
+    $result = Invoke-Validator @('-Ndk', $ndkExplicit, '-CMake', $fakeCMakeSpaced, '-BuildDir', $buildDir, '-RunOnDevice', '-Adb', $fakeAdbSpaced, '-Serial', 'offline')
+    Assert-True (!$result.Success -and $result.Error -match 'public API contract test failed') 'Simulated contract-test failure was not surfaced.'
+    $calls = @(Read-Log $adbLog)
+    Assert-True (($calls[-2] -contains 'rm') -and ($calls[-1] -contains 'rmdir')) 'Missing cleanup after a failed contract test.'
 }
 
 Write-Output "Android validator offline tests: $passed passed, $failed failed."

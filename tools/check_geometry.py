@@ -5,6 +5,9 @@ from pathlib import Path
 import struct
 import sys
 import check_leaf_gate
+import check_frame_timing
+import check_local_segment
+import check_nested_receiver
 import check_mesh_face
 import check_mesh_walk
 import check_mesh_publication
@@ -39,7 +42,7 @@ def run():
 
     def invoke(name, *args):
         large = name in ("probe_joined","probe_bus_lists","probe_bus_scene","probe_mesh_face",
-                         "probe_mesh_walk","probe_mesh_publish","probe_full_scene")
+                         "probe_mesh_walk","probe_mesh_publish","probe_full_scene","probe_nested")
         capacity=0xc000 if name=="probe_full_scene" else 0x6000
         if name=="probe_full_scene":
             check(len(args)==3 and len(args[0])==104 and len(args[1])==960 and
@@ -104,6 +107,9 @@ def run():
     check_traversal_exit.run(invoke)
     check_group_map.run(invoke)
     check_segment_box.main(invoke)
+    check_local_segment.run(invoke)
+    check_frame_timing.main(invoke)
+    check_nested_receiver.run(invoke)
     check_broadphase_lists.run(invoke)
     check_mesh_face.run(invoke)
     check_mesh_walk.run(invoke)
@@ -341,6 +347,9 @@ def run():
         else:
             raise ValueError("use leaf or face")
         print(f"PASS {directory} {kind} {value} on both builds")
+
+    import check_pair_consumer
+    check_pair_consumer.run(invoke)
 
 
 if __name__ == "__main__":

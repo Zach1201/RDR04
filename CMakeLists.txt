@@ -15,10 +15,14 @@ set(RDR_CORE_SOURCES
     native/assets.c
     native/geometry.c
     native/grid.c
+    native/ee_memory.c
+    native/ee_cpu.c
     native/inflate.c
     native/lifecycle.c
+    native/loader.c
     native/pose.c
     native/runtime.c
+    native/scene.c
     native/simulation.c
     native/update.c
     native/vector.c
@@ -60,6 +64,8 @@ if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 if(ANDROID)
     target_link_options(rdr_android PRIVATE "-Wl,-z,max-page-size=16384")
+    # Built only when the diagnostic APK requests its separate JNI bridge.
+    add_subdirectory(android/diagnostics EXCLUDE_FROM_ALL)
 endif()
 
 add_executable(rdr_api_smoke tests/native_api_smoke.c)
@@ -74,8 +80,53 @@ add_executable(rdr_api_contract tests/native_api_contract.c)
 target_compile_options(rdr_api_contract PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
 target_link_libraries(rdr_api_contract PRIVATE rdr_api)
 
+add_executable(rdr_grid_safety_test tools/grid_safety_test.c)
+target_compile_options(rdr_grid_safety_test PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+target_link_libraries(rdr_grid_safety_test PRIVATE rdr_core)
+
+add_executable(rdr_runtime_scene_test tests/runtime_scene.c)
+target_compile_options(rdr_runtime_scene_test PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+target_link_libraries(rdr_runtime_scene_test PRIVATE rdr_core)
+
+if(ANDROID OR (BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    add_executable(rdr_posix_disc_test tests/posix_disc_test.c android/posix_disc.c)
+    target_include_directories(rdr_posix_disc_test PRIVATE android native)
+    target_compile_options(rdr_posix_disc_test PRIVATE -Wall -Wextra -Werror)
+    if(NOT ANDROID)
+        add_test(NAME rdr_posix_disc COMMAND rdr_posix_disc_test)
+        set_tests_properties(rdr_posix_disc PROPERTIES LABELS "headless;iso-free" TIMEOUT 30)
+    endif()
+endif()
+
 if(BUILD_TESTING AND NOT ANDROID)
+    foreach(fixture IN ITEMS physics_schedule impact_response)
+        add_executable(rdr_${fixture}_test tests/${fixture}.c)
+        target_compile_options(rdr_${fixture}_test PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+        target_link_libraries(rdr_${fixture}_test PRIVATE rdr_core)
+        add_test(NAME rdr_${fixture} COMMAND rdr_${fixture}_test)
+        set_tests_properties(rdr_${fixture} PROPERTIES LABELS "headless;iso-free" TIMEOUT 30)
+    endforeach()
     add_test(NAME rdr_public_api_smoke COMMAND rdr_api_smoke)
     add_test(NAME rdr_public_api_shared_smoke COMMAND rdr_api_shared_smoke)
     add_test(NAME rdr_public_api_contract COMMAND rdr_api_contract)
+    add_test(NAME rdr_grid_safety COMMAND rdr_grid_safety_test)
+    add_test(NAME rdr_runtime_scene COMMAND rdr_runtime_scene_test)
+    add_executable(rdr_ee_memory_test tests/ee_memory.c)
+    target_compile_options(rdr_ee_memory_test PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+    target_link_libraries(rdr_ee_memory_test PRIVATE rdr_core)
+    add_test(NAME rdr_ee_memory COMMAND rdr_ee_memory_test)
+    add_executable(rdr_ee_cpu_test tests/ee_cpu.c)
+    target_compile_options(rdr_ee_cpu_test PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+    target_link_libraries(rdr_ee_cpu_test PRIVATE rdr_core)
+    add_test(NAME rdr_ee_cpu COMMAND rdr_ee_cpu_test)
+    set_tests_properties(
+        rdr_public_api_smoke
+        rdr_public_api_shared_smoke
+        rdr_public_api_contract
+        rdr_grid_safety
+        rdr_runtime_scene
+        rdr_ee_memory
+        rdr_ee_cpu
+        PROPERTIES LABELS "headless;iso-free" TIMEOUT 120
+    )
 endif()

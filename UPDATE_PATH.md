@@ -54,7 +54,9 @@ The conditional path at `00236C9C` passes this value in `f12` to `00118000`.
 
 Separately, `00236594` and `00236914` bracket part of the update with Count
 reads. The same scale converts the difference to seconds stored at context
-`+14`. This measures work within the update; frame cadence remains unverified.
+`+14`. This measures work within the update. The [live Phase 2 timing
+trace](GAME_LOOP.md#live-frame-timing--phase-2) separately counted two
+NTSC fields per outer update in the sampled gameplay scene.
 
 ## Application dispatch
 

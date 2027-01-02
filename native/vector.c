@@ -324,3 +324,160 @@ int geometry_mesh_face(const UpdateBus *bus, uint32_t receiver, uint32_t index,
     return geometry_indexed_face_vector(bus,faces+32*index,vertices,vertex_count,
                                         start,end,limit,out);
 }
+
+/* A known leaf has no children. Its inclusion test is separate from descent. */
+static int leaf_contains(const UpdateBus *bus,uint32_t leaf,const float point[3]) {
+    uint32_t one=1,found;
+    return geometry_start_leaf(bus,leaf,point,&one,&found);
+}
+
+/* 002ACA90: private equivalent of the cleared receiver +80 bitmap. */
+static int mesh_candidate(const UpdateBus *bus, MeshWalk *p, MeshTrace *trace,
+                          uint32_t counts[3], int strict) {
+    uint32_t root,leaf,previous=0;
+    if (!p->receiver || (p->receiver&3) || p->receiver>0x2000000-128 ||
+        !p->faces || p->faces>65536 || !p->vertices || p->vertices>65536 ||
+        !p->budget || p->budget>4096 || !vector_float(p->bias) ||
+        !vector_float(p->limit) || p->limit<0 ||
+        !bus->load(bus->state,p->receiver+0x7c,4,&root)) return -1;
+    float walk[10];
+    for (unsigned i=0;i<3;i++) {
+        walk[i]=p->end[i]-p->start[i];
+        if (!vector_float(walk[i])) return -1;
+        walk[3+i]=walk[i]==0 ? 0 : 1.0f/walk[i];
+    }
+    walk[9]=p->bias;
+    int status=geometry_segment_leaf(bus,root,p->start,p->end,p->bias,
+                                     &p->budget,&leaf,walk+6);
+    if (status!=1) return status;
+    volatile uint8_t seen[8192];
+    for (unsigned i=0;i<(p->faces+7)/8;i++) seen[i]=0;
+    trace->index=UINT32_MAX;
+    trace->leaves=trace->tests=trace->duplicates=0;
+    float limit=p->limit;
+    for (;;) {
+        uint16_t ids[128],count=0;
+        int local_hit=0;
+        ++trace->leaves;
+        if (geometry_leaf_entries(bus,leaf,p->start,p->end,ids,128,&count)<0 ||
+            count>p->budget) return -1;
+        p->budget-=count;
+        counts[1]+=count;
+        for (unsigned i=0;i<count;i++) {
+            unsigned id=ids[i],mask=1u<<(id&7);
+            if (id>=p->faces) return -1;
+            unsigned old=seen[id>>3];
+            seen[id>>3]=(uint8_t)(old|mask);
+            if (old&mask) {
+                ++trace->duplicates;
+                if (trace->index==id && limit<=1) local_hit=1;
+                continue;
+            }
+            ++trace->tests;
+            int hit=geometry_mesh_face(bus,p->receiver,id,p->faces,p->vertices,
+                                       p->start,p->end,limit,&trace->hit);
+            if (hit<0) return -1;
+            if (hit) {
+                ++counts[2];
+                trace->index=id;
+                limit=trace->hit.fraction;
+                local_hit=1;
+            }
+        }
+        if (local_hit) {
+            int inside=leaf_contains(bus,leaf,trace->hit.point);
+            if (inside<0) return -1;
+            if (inside) break;
+        }
+        int end=leaf_contains(bus,leaf,p->end);
+        if (end<0) return -1;
+        if (end) break;
+        uint32_t next[4];
+        int moved=geometry_advance_leaf(bus,root,leaf,walk,&p->budget,next);
+        if (moved<0) return -1;
+        if (!moved) {
+            if (strict && trace->index!=UINT32_MAX) return -1;
+            break;
+        }
+        if (next[3]==leaf || next[3]==previous) {
+            if (strict) return -1;
+            trace->index=UINT32_MAX;
+            break;
+        }
+        previous=leaf;
+        leaf=next[3];
+    }
+    counts[0]=trace->leaves;
+    return trace->index==UINT32_MAX ? 0 : 1;
+}
+
+static int overlaps(const void *a, uintptr_t n, const void *b, uintptr_t m) {
+    uintptr_t x=(uintptr_t)a,y=(uintptr_t)b;
+    return x<=y ? y-x<n : x-y<m;
+}
+
+int geometry_walk_mesh(const UpdateBus *bus, MeshWalk *request, MeshTrace *out,
+                       uint32_t counts[3]) {
+    if (!bus || !bus->load || !request || !out ||
+        (((uintptr_t)request|(uintptr_t)out|(uintptr_t)counts)&3) ||
+        overlaps(request,sizeof(*request),out,sizeof(*out)) ||
+        (counts && (overlaps(counts,12,request,sizeof(*request)) ||
+                    overlaps(counts,12,out,sizeof(*out))))) return -1;
+    uint32_t totals[3]={0,0,0};
+    MeshTrace trace;
+    int status=mesh_candidate(bus,request,&trace,totals,0);
+    if (status==1) *out=trace;
+    if (status>=0 && counts)
+        for (unsigned i=0;i<3;i++) counts[i]=totals[i];
+    return status;
+}
+
+int geometry_query_receiver(const UpdateBus *bus, uint32_t receiver,
+                            const float start[3], const float end[3], float limit,
+                            uint32_t *budget, MeshTrace *out, uint32_t counts[3]) {
+    uint32_t table,method,vertices,faces,after;
+    VectorScalar bias;
+    MeshWalk request;
+    if (!bus || !bus->load || !receiver || (receiver&3) || receiver>0x2000000-144 ||
+        !start || !end || !budget || !out ||
+        (((uintptr_t)start|(uintptr_t)end|(uintptr_t)budget|(uintptr_t)out|(uintptr_t)counts)&3) ||
+        overlaps(budget,4,out,sizeof(*out)) ||
+        (counts && (overlaps(budget,4,counts,12) || overlaps(counts,12,out,sizeof *out))) ||
+        !*budget || *budget>4096 || !vector_float(limit) || limit<0) return -1;
+    for (unsigned i=0;i<2;i++) {
+        const float *point=i ? end : start;
+        if (!vector_finite3(point) || overlaps(point,12,budget,4) ||
+            overlaps(point,12,out,sizeof(*out)) ||
+            (counts && overlaps(point,12,counts,12))) return -1;
+    }
+    if (!bus->load(bus->state,receiver,4,&table) || !table || (table&3) ||
+        table>0x2000000-92 ||
+        !bus->load(bus->state,table+0x58,4,&method) || method!=0x2aca90 ||
+        !bus->load(bus->state,receiver+0x4c,4,&request.vertices) ||
+        !bus->load(bus->state,receiver+0x50,4,&request.faces) ||
+        !bus->load(bus->state,receiver+0x68,4,&vertices) ||
+        !bus->load(bus->state,receiver+0x6c,4,&faces) ||
+        !bus->load(bus->state,receiver+0x70,4,&after) ||
+        !vertices || (vertices&3) || after>0x2000000 ||
+        (((uint64_t)vertices+12ull*request.vertices+15)&~15ull)!=faces ||
+        (uint64_t)faces+32ull*request.faces!=after ||
+        !bus->load(bus->state,0x4f7ee0,4,&bias.u)) return -1;
+    request.receiver=receiver;
+    request.limit=limit;
+    request.bias=bias.f;
+    request.budget=*budget;
+    for (unsigned i=0;i<3;i++) {
+        request.start[i]=start[i];
+        request.end[i]=end[i];
+    }
+    /* The generic walk models the EE exit branches for isolated tests.
+       Do not publish unconfirmed repeat/retained-one outcomes in a scene. */
+    MeshTrace trace;
+    uint32_t totals[3]={0,0,0};
+    int status=mesh_candidate(bus,&request,&trace,totals,1);
+    *budget=request.budget;
+    if (status==1) *out=trace;
+    if (status>=0 && counts)
+        for (unsigned i=0;i<3;i++) counts[i]=totals[i];
+    return status;
+}

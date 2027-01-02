@@ -313,15 +313,61 @@ static int constraint_delta(const float *delta, const float *axis,
     return 1;
 }
 
-/*
- * 0049BB30 active branch through 0049C2AC.  This deliberately stops before
- * 003EFD88, 003F0048 or 003EE8E8: those services are not yet exposed through
- * the checked bus.  The two constraint vectors are the linear and angular
- * vectors installed at +1B0 and +1BC.  Non-positive counts skip the
- * corresponding update, count one keeps the projected component, count two
- * keeps its complement, and larger counts apply the solver result without a
- * projection.
- */
+/* 003EF138 scales the basis before multiplying by its transpose.
+   003EF050 scales the transposed basis instead. Preserve multiplication
+   order: the two symmetric tensors need not be bitwise symmetric. */
+static void inertia_tensor(const float *basis, const float *diagonal, int inverse, float *tensor) {
+    for (unsigned i=0; i<3; i++)
+        for (unsigned j=0; j<3; j++) {
+            unsigned x = inverse ? j : i, y = inverse ? i : j;
+            tensor[3*i+j] = (basis[x]*diagonal[0])*basis[y] +
+                            (basis[3+x]*diagonal[1])*basis[3+y] +
+                            (basis[6+x]*diagonal[2])*basis[6+y];
+        }
+}
+
+/* 0049BE80..0049C2A8: update momentum directly. For one or two angular
+   constraints the projection occurs in angular velocity space. The cap
+   service recomputes omega later. */
+static int derived_momentum(const UpdateBus *b, uint32_t p, float dt, int linear, int angular) {
+    for (unsigned k=0; k<2; k++) {
+        int mode = k ? angular : linear;
+        if (!mode) continue;
+        unsigned off = 12*k;
+        float impulse[3], force[3], momentum[3], delta[3], axis[3], selected[3];
+        if (!get(b,p+0xa8+off,impulse,3) || !get(b,p+0x90+off,force,3) ||
+            !get(b,p+0x28+off,momentum,3)) return 0;
+        for (unsigned i=0; i<3; i++) delta[i] = impulse[i]+dt*force[i];
+        if (mode < 3) {
+            if (!get(b,p+0x1b0+off,axis,3)) return 0;
+            if (k) {
+                float basis[9], inertia[3], inv[3], tensor[9], omega[3];
+                if (!get(b,p+0x60,basis,9) || !get(b,p+8,inertia,3) ||
+                    !get(b,p+0x14,inv,3)) return 0;
+                inertia_tensor(basis,inv,1,tensor);
+                world(tensor,delta,omega);
+                constraint_delta(omega,axis,mode,selected);
+                inertia_tensor(basis,inertia,0,tensor);
+                world(tensor,selected,delta);
+            } else {
+                constraint_delta(delta,axis,mode,selected);
+                for (unsigned i=0; i<3; i++) delta[i] = selected[i];
+            }
+        }
+        for (unsigned i=0; i<3; i++) momentum[i] += delta[i];
+        if (!put(b,p+0x28+off,momentum,3)) return 0;
+        if (!k) {
+            float inv_mass, v[3];
+            if (!get(b,p+4,&inv_mass,1)) return 0;
+            for (unsigned i=0; i<3; i++) v[i] = momentum[i]*inv_mass;
+            if (!put(b,p+0x40,v,3)) return 0;
+        }
+    }
+    return 1;
+}
+
+/* 0049BB30 through the first cap or reset. Byte +1A0 selects the solver;
+   signed counts select which updates run on either branch. */
 int step_derived_pre_service(const UpdateBus *b, uint32_t p, float dt,
                              uint32_t *next_service) {
     uint32_t mode, linear_count, angular_count;
@@ -334,8 +380,7 @@ int step_derived_pre_service(const UpdateBus *b, uint32_t p, float dt,
         p > UINT32_MAX-0x1cf || !(dt >= -FLT_MAX && dt <= FLT_MAX))
         return 0;
     if (!b->load(b->state,p+0x1a0,1,&mode)) return 0;
-    if (!mode) return 1;
-    if (!body_terms(b,p,dt,dv,dw,tensor) ||
+    if ((mode && !body_terms(b,p,dt,dv,dw,tensor)) ||
         !b->load(b->state,p+0x1c8,4,&linear_count) ||
         !b->load(b->state,p+0x1cc,4,&angular_count))
         return 0;
@@ -343,7 +388,8 @@ int step_derived_pre_service(const UpdateBus *b, uint32_t p, float dt,
                   linear_count == 1 ? 1 : linear_count == 2 ? 2 : 3;
     angular_mode = (int32_t)angular_count <= 0 ? 0 :
                    angular_count == 1 ? 1 : angular_count == 2 ? 2 : 3;
-    if (linear_mode) {
+    if (!mode && !derived_momentum(b,p,dt,linear_mode,angular_mode)) return 0;
+    if (mode && linear_mode) {
         if ((linear_mode == 1 || linear_mode == 2) &&
             !get(b,p+0x1b0,axis,3))
             return 0;
@@ -354,7 +400,7 @@ int step_derived_pre_service(const UpdateBus *b, uint32_t p, float dt,
         if (!put(b,p+0x40,velocity,3) || !put(b,p+0x28,momentum,3))
             return 0;
     }
-    if (angular_mode) {
+    if (mode && angular_mode) {
         if ((angular_mode == 1 || angular_mode == 2) &&
             !get(b,p+0x1bc,axis,3))
             return 0;
@@ -371,6 +417,33 @@ int step_derived_pre_service(const UpdateBus *b, uint32_t p, float dt,
         else if (linear_mode) *next_service = 0x003f0048;
         else *next_service = 0x003f0120;
     }
+    return 1;
+}
+
+/* 0049C2AC..0049C5A8 for nonpositive linear count. Positive linear
+   counts require 0049B6C8. The 003EEB30 small-angle exit skips the
+   table callback entirely; larger rotations need additional body state. */
+int step_derived_angular(const UpdateBus *b, uint32_t p, float dt, float displacement[3]) {
+    uint32_t table, linear, angular, first;
+    float selected[3] = {0};
+    if (!b || !b->load || !b->store_small || !displacement || !p || (p&3) ||
+        p > UINT32_MAX-0x1cf ||
+        !b->load(b->state,p+0x1ac,4,&table) || table != 0x513d10 ||
+        !b->load(b->state,p+0x1c8,4,&linear) || (int32_t)linear > 0 ||
+        !b->load(b->state,p+0x1cc,4,&angular) ||
+        !step_derived_pre_service(b,p,dt,&first)) return 0;
+    if ((int32_t)angular > 0) {
+        float delta[3], omega[3], axis[3];
+        int mode = angular < 3 ? (int)angular : 3;
+        if (first != 0x3efd88 || !service_angular_cap(b,p) ||
+            !get(b,p+0xcc,delta,3) || !get(b,p+0x4c,omega,3) ||
+            (mode < 3 && !get(b,p+0x1bc,axis,3))) return 0;
+        for (unsigned i=0; i<3; i++) delta[i] += dt*omega[i];
+        constraint_delta(delta,axis,mode,selected);
+        if (!(dot(selected,selected) <= 1e-6f)) return 0;
+    } else if (first != 0x3f0120) return 0;
+    if (!service_reset(b,p)) return 0;
+    for (unsigned i=0; i<3; i++) displacement[i] = selected[i];
     return 1;
 }
 

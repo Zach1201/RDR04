@@ -5,13 +5,13 @@ Push-Location "$PSScriptRoot\.."
 try {
 $flags=@('-O2','-Wall','-Wextra','-Werror','-std=c11','-ffp-contract=off',
          '-fno-stack-protector',
-          '-shared','native/geometry.c','native/grid.c','native/vector.c','native/pose.c',
-          'tools/geometry_test.c','tools/owner_chain_test.c')
+          '-shared','native/geometry.c','native/scene.c','native/grid.c','native/vector.c','native/pose.c',
+          'native/update.c','tools/geometry_test.c','tools/owner_chain_test.c')
     & $Zig cc @flags -o analysis/geometry-test.dll
     if ($LASTEXITCODE) { throw 'Windows geometry fixture failed to build' }
     & $Zig cc @flags -target aarch64-linux-android -ffreestanding -fPIC -nostdlib `
         '-Wl,--no-undefined' '-Wl,-z,max-page-size=16384' `
-        '-Wl,--version-script=analysis/geometry-symbols.vers' -o analysis/libgeometry-check.so
+        '-Wl,--version-script=tools/geometry-probes.vers' -o analysis/libgeometry-check.so
     if ($LASTEXITCODE) { throw 'Android geometry fixture failed to link' }
     # check_geometry.py runs the slab comparison through both target bridges.
     foreach ($probe in 'caller','captures') {

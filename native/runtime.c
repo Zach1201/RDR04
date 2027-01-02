@@ -60,7 +60,14 @@ static int runtime_float(Runtime *rt, uint32_t address, float *value) {
 /* Host stand-ins for the unresolved services surrounding 002BF168. */
 static int runtime_accept(void *state, uint32_t manager, const float start[3],
                           const float end[3]) {
-    (void)state; (void)manager; (void)start; (void)end;
+    Runtime *rt=state;
+    (void)start; (void)end;
+    if (!rt || manager!=rt->manager) return 0;
+    rt->broadphase_count=0;
+    rt->broadphase_position=0;
+    rt->broadphase_group=0;
+    rt->broadphase_chain=0;
+    rt->broadphase_ready=0;
     return 1;
 }
 static int runtime_notify(void *state, uint32_t manager, uint32_t list,
@@ -81,6 +88,91 @@ static int runtime_finish(void *state, uint32_t manager) {
 #define QUERY_OUT 0x3a0u
 #define QUERY_CURSOR 0x3d0u
 
+/*
+ * The recovered broadphase boundary is callback-driven because the live
+ * manager arrays and post-filter services are not yet a production contract.
+ * The synthetic runtime does, however, own the same record pool and the
+ * already-verified +0/+6 record heads.  Use that one proven stage here rather
+ * than maintaining a second record-chain enumerator.  The 0x04/0x08/0x01
+ * array stages remain deliberately outside the runtime query.
+ */
+static int runtime_broad_descriptor(void *state, uint32_t manager,
+                                    uint32_t group, uint16_t heads[5]) {
+    Runtime *rt=state;
+    uint32_t groups, base, value;
+    if (!rt || !heads || manager!=rt->manager ||
+        !load(rt,manager+0xdc,2,&groups) || group>=groups ||
+        !load(rt,manager+0xe0,4,&base) || !base ||
+        base>UINT32_MAX-10u*group-8u)
+        return 0;
+    for (unsigned i=0; i<5; ++i) heads[i]=UINT16_MAX;
+    /* Group zero is the free pool and group one is the parked pool in this
+       fixture; the recovered query starts at group two. */
+    if (group<2) {
+        rt->broadphase_group=group;
+        return 1;
+    }
+    if (!load(rt,base+10u*group,2,&value)) return 0;
+    heads[0]=(uint16_t)value;
+    if (!load(rt,base+10u*group+6u,2,&value)) return 0;
+    heads[3]=(uint16_t)value;
+    rt->broadphase_group=group;
+    return 1;
+}
+
+static int runtime_broad_visit(void *state, uint32_t manager,
+                               BroadphaseSource source, uint16_t index,
+                               uint32_t *object, uint16_t *next,
+                               uint16_t *quantized) {
+    Runtime *rt=state;
+    uint32_t record, holder, value, seen, slot, bit;
+    if (!rt || manager!=rt->manager || !object || !next || !quantized ||
+        (source!=BROADPHASE_RECORD_HEAD0 &&
+         source!=BROADPHASE_RECORD_HEAD6) ||
+        index>=rt->count || !rt->records ||
+        rt->records>UINT32_MAX-704u*index)
+        return 0;
+    record=rt->records+704u*index;
+    if (!load(rt,record+0x10,2,&value) || value!=rt->broadphase_group ||
+        !load(rt,record,2,&value) || value>UINT16_MAX)
+        return -1;
+    *next=(uint16_t)value;
+    if (!load(rt,record+0x14,4,&holder) || !holder || (holder&3) ||
+        !load(rt,holder,4,object) || !*object || (*object&3))
+        return -1;
+    slot=rt->motion+QUERY_CURSOR+16u+(index/32u)*4u;
+    bit=1u<<(index%32u);
+    if (!load(rt,slot,4,&seen) || (seen&bit) || !word(rt,slot,seen|bit))
+        return -1;
+    *quantized=index;
+    rt->broadphase_chain=(source==BROADPHASE_RECORD_HEAD6);
+    return 1;
+}
+
+static int runtime_broad_predicate(void *state, uint32_t manager,
+                                   uint32_t object) {
+    Runtime *rt=state;
+    uint32_t parent, shape, enabled;
+    if (!rt || manager!=rt->manager || !object || (object&3) ||
+        !load(rt,object+4,4,&parent) || !parent || (parent&3) ||
+        !load(rt,parent+12,4,&shape) || !shape || (shape&3) ||
+        !load(rt,shape+7,1,&enabled))
+        return -1;
+    return enabled ? 1 : 0;
+}
+
+static int runtime_broad_post(void *state, uint32_t manager,
+                              uint32_t object, uint32_t slot,
+                              uint16_t quantized) {
+    Runtime *rt=state;
+    if (!rt || manager!=rt->manager || !object || slot!=0xa8 ||
+        quantized>=rt->count || rt->broadphase_count>=MAX_BODIES)
+        return 0;
+    rt->broadphase_candidates[rt->broadphase_count++]=(SceneCandidate){
+        2u*rt->broadphase_group+rt->broadphase_chain, quantized, object};
+    return 1;
+}
+
 static int cursor_save(Runtime *rt, uint32_t group, uint32_t chain,
                        uint32_t index, uint32_t visited) {
     uint32_t c=rt->motion+QUERY_CURSOR;
@@ -91,48 +183,31 @@ static int cursor_save(Runtime *rt, uint32_t group, uint32_t chain,
 static int runtime_enumerate(void *state, uint32_t manager, uint32_t mask,
                              uint32_t *budget, SceneCandidate *candidate) {
     Runtime *rt=state;
-    uint32_t groups, heads, records, c=rt->motion+QUERY_CURSOR;
-    uint32_t group, chain, index, visited;
-    if (!budget || !candidate || manager!=rt->manager) return -1;
+    uint32_t groups, declared_count, records, heads, expected, visited;
+    if (!rt || !budget || !candidate || manager!=rt->manager) return -1;
     if (!load(rt,manager+0xdc,2,&groups) || groups!=12 ||
-        !load(rt,manager+0xe0,4,&heads) || heads!=rt->records+704u*rt->count ||
-        !load(rt,manager+0x34,4,&records) ||
-        records!=rt->records ||
-        !load(rt,c,4,&group) || !load(rt,c+4,4,&chain) ||
-        !load(rt,c+8,4,&index) || !load(rt,c+12,4,&visited)) {
+        !load(rt,manager+0x24,2,&declared_count) ||
+        declared_count!=rt->count ||
+        !load(rt,manager+0x34,4,&records) || records!=rt->records ||
+        rt->records>UINT32_MAX-704u*rt->count ||
+        !load(rt,manager+0xe0,4,&heads) ||
+        heads!=(expected=rt->records+704u*rt->count))
         return -1;
+    if (!(mask & 0x02u)) return 0;
+    if (!rt->broadphase_ready) {
+        BroadphaseHooks hooks;
+        hooks.descriptor=runtime_broad_descriptor;
+        hooks.visit=runtime_broad_visit;
+        hooks.predicate=runtime_broad_predicate;
+        hooks.post=runtime_broad_post;
+        int status=geometry_broadphase(&rt->bus,manager,groups,0x02u,
+                                       budget,&hooks,&visited);
+        if (status<0) return -1;
+        rt->broadphase_ready=1;
     }
-    for (;;) {
-        uint32_t current, record, member, holder, object, parent, shape, enabled;
-        if (index==0xffff) {
-            for (;;) {
-                if (chain) { chain=0; group++; } else chain=1;
-                if (group>=groups) {
-                    if (!cursor_save(rt,group,chain,index,visited)) return -1;
-                    return 0;
-                }
-                if (!(mask & (chain ? 2u : 1u))) continue;
-                if (!load(rt,heads+10*group+(chain ? 6u : 0u),2,&index)) return -1;
-                if (index!=0xffff) break;
-            }
-        }
-        if (++visited>rt->count || index>=rt->count) return -1;
-        uint32_t seen, slot=c+16+4*(index/32), bit=1u<<(index%32);
-        if (!load(rt,slot,4,&seen) || (seen&bit) || !word(rt,slot,seen|bit)) return -1;
-        current=index;
-        record=records+704u*index;
-        if (!load(rt,record,2,&index) ||
-            !cursor_save(rt,group,chain,index,visited)) return -1;
-        if (!load(rt,record+0x10,2,&member) || member!=group) return -1;
-        if (!load(rt,record+0x14,4,&holder) || !holder || (holder&3) ||
-            !load(rt,holder,4,&object) || !object || (object&3)) return -1;
-        if (!load(rt,object+4,4,&parent) || !parent || (parent&3) ||
-            !load(rt,parent+12,4,&shape) || !shape || (shape&3) ||
-            !load(rt,shape+7,1,&enabled)) return -1;
-        if (!enabled) continue;
-        *candidate=(SceneCandidate){2*group+chain,current,object};
-        return 1;
-    }
+    if (rt->broadphase_position>=rt->broadphase_count) return 0;
+    *candidate=rt->broadphase_candidates[rt->broadphase_position++];
+    return 1;
 }
 
 static int runtime_narrow(void *state, uint32_t object, uint32_t receiver,
@@ -199,8 +274,8 @@ static int runtime_publish(void *state, uint32_t out, uint32_t object,
     return 1;
 }
 
-static int runtime_query(void *state, uint32_t manager, uint32_t target,
-                         const float start[3], const float end[3], float hit[3]) {
+static int query_impl(void *state, uint32_t manager, uint32_t target,
+                      const float start[3], const float end[3], float hit[3], int scheduled) {
     Runtime *rt=state;
     uint32_t groups=0, out, c, value;
     int result;
@@ -213,8 +288,26 @@ static int runtime_query(void *state, uint32_t manager, uint32_t target,
     hooks.post=runtime_post;
     hooks.finish=runtime_finish;
     if (!rt || manager!=rt->manager || target!=0x2bf168 ||
-        !finite_vector(start) || !finite_vector(end) || !hit ||
-        !rt->records || !rt->count || rt->count>MAX_BODIES ||
+        !finite_vector(start) || !finite_vector(end) || !hit) return -1;
+    if (rt->scene) {
+        uint32_t output[11];
+        SceneSource request=*rt->scene;
+        if (scheduled) {
+            /* 00468D98..00468E04, including the JALR delay slot. */
+            request.exclude=0;
+            request.flags[0]=0x110f;
+            request.flags[1]=UINT32_MAX;
+            request.mask=15;
+        }
+        rt->queries++;
+        result=scene_resolve(&request,start,end,&rt->budget,output,0,0);
+        if (result==1) for (unsigned i=0;i<3;i++) {
+            union { uint32_t u; float f; } point={output[1+i]};
+            hit[i]=point.f;
+        }
+        return result;
+    }
+    if (!rt->records || !rt->count || rt->count>MAX_BODIES ||
         rt->records>UINT32_MAX-704u*(rt->count-1) ||
         !rt->bus.load || !rt->bus.store_word || !rt->bus.store_small) return -1;
     if (!load(rt,manager+0xdc,2,&groups) || !groups) return -1;
@@ -231,6 +324,21 @@ static int runtime_query(void *state, uint32_t manager, uint32_t target,
         if (!finite_float(v.f)) return -1;
         hit[i]=v.f;
     }
+    return 1;
+}
+static int runtime_query(void *state, uint32_t manager, uint32_t target,
+                          const float start[3], const float end[3], float hit[3]) {
+    return query_impl(state,manager,target,start,end,hit,1);
+}
+static int runtime_impact(void *state, const float hit[3]) {
+    Runtime *rt=state;
+    return rt->scene && finite_vector(hit) && impact_response(rt->impacts,hit);
+}
+int runtime_bind_impacts(Runtime *rt, const ImpactServices *services) {
+    if (!rt || !rt->memory || rt->failed ||
+        (services && (!rt->scene || !impact_services_valid(services)))) return 0;
+    rt->impacts=services;
+    rt->hooks.impact=services ? runtime_impact : 0;
     return 1;
 }
 static int save_center(void *state, uint32_t owner, const float *point) {
@@ -276,11 +384,17 @@ int runtime_init(Runtime *rt, uint8_t *memory, uint32_t bytes, unsigned count) {
     rt->bus=(UpdateBus){rt,load,dispatch,word,store};
     rt->hooks.query=runtime_query;
     rt->hooks.impact=0;
+    rt->impacts=0;
     rt->hooks.center=save_center;
+    rt->scene=0;
     rt->memory=memory; rt->used=ARENA; rt->count=count;
     rt->budget=0; /* runtime_tick or a direct query caller supplies the budget. */
     rt->clock=(UpdateClock){0,0,0};
+    rt->override_clock=(ClockOverride){0};
     rt->body_calls=rt->record_calls=rt->moves=rt->queries=0;
+    rt->broadphase_count=rt->broadphase_position=0;
+    rt->broadphase_group=rt->broadphase_chain=0;
+    rt->broadphase_ready=0;
     rt->controller_current=rt->controller_previous=0;
     for (unsigned j=0; j<3; j++) rt->center[j]=0;
     for (unsigned i=0; i<0x1c0; i++) memory[0x73b780+i]=0;
@@ -311,7 +425,8 @@ int runtime_init(Runtime *rt, uint8_t *memory, uint32_t bytes, unsigned count) {
     REQUIRE(attach_child(&rt->bus,root,motion,1));
     W(wrapper,0x505040); W(wrapper+12,1); W(wrapper+0x1c,m);
     REQUIRE(attach_child(&rt->bus,root,wrapper,1));
-    W(m+8,tags); W(m+12,indices); H(m+0x24,count); W(m+0x34,rt->records);
+    H(m+4,count); W(m+8,tags); W(m+12,indices); H(m+0x24,count);
+    W(m+0x34,rt->records);
     W(m+0x84,0x5071c8); W(m+0x90,list); W(m+0x94,flags);
     W(m+0xbc,bits(29)); W(m+0xc4,bits(29)); H(m+0xca,2); H(m+0xce,2);
     W(m+0xd4,bits(0.1f)); H(m+0xdc,12); W(m+0xe0,heads);
@@ -352,7 +467,7 @@ int runtime_scene_query(Runtime *rt, const float start[3], const float end[3],
         budget>1000000u) return -1;
     previous_budget=rt->budget;
     rt->budget=budget;
-    result=runtime_query(rt,rt->manager,0x2bf168u,start,end,result_point);
+    result=query_impl(rt,rt->manager,0x2bf168u,start,end,result_point,0);
     rt->budget=previous_budget;
     if (result==1) {
         if (!finite_vector(result_point)) return -1;
@@ -363,9 +478,17 @@ int runtime_scene_query(Runtime *rt, const float start[3], const float end[3],
 
 int runtime_tick(Runtime *rt, float dt, const uint8_t *packet, unsigned size,
                  const float impulse[3]) {
+    return runtime_tick_scheduled(rt,dt,packet,size,impulse,0);
+}
+
+int runtime_tick_scheduled(Runtime *rt, float dt, const uint8_t *packet, unsigned size,
+                           const float impulse[3], const PhysicsSchedule *schedule) {
     if (!rt || rt->failed || !rt->memory || !impulse) return 0;
     rt->failed=1;
-    rt->clock.seconds=dt;
+    REQUIRE(!rt->impacts || (rt->scene && impact_services_valid(rt->impacts)));
+    int overridden=consume_clock_override(&rt->override_clock,dt);
+    REQUIRE(overridden>=0);
+    rt->clock.seconds=overridden ? rt->override_clock.published : dt;
     REQUIRE(finish_clock(&rt->clock,0.0001f,0.1f));
     W(0x4f7df0,bits(rt->clock.seconds)); W(0x4f7df8,bits(rt->clock.reciprocal));
     W(0x4f7e0c,rt->clock.iterations);
@@ -377,13 +500,24 @@ int runtime_tick(Runtime *rt, float dt, const uint8_t *packet, unsigned size,
         REQUIRE(impulse[i]>=-FLT_MAX && impulse[i]<=FLT_MAX);
         W(rt->records+0xc0+0xa8+4*i,bits(impulse[i]));
     }
-    /* Explicit test schedule. No claim that the original holder loop has
-       this order or that the queue is cleared here by the game. */
-    for (unsigned j=0; j<rt->count; j++) {
-        uint32_t h=rt->records+704*j+32, table, target;
-        REQUIRE(load(rt,h+0x8c,4,&table) && table==0x507508 &&
-                load(rt,table+12,4,&target) && target==0x2b7030 &&
-                dispatch(rt,target,h,0));
+    if (schedule) {
+        uint32_t remaining=PHYSICS_MAX_EVENTS;
+        REQUIRE((!schedule->count || schedule->events) && schedule->count<=remaining);
+        for (uint32_t j=0; j<schedule->count; ++j) {
+            uint32_t h=schedule->events[j].holder;
+            uint32_t offset=h-(rt->records+32);
+            REQUIRE(offset%704==0 && offset/704<rt->count &&
+                    schedule->events[j].body==h+0xa0);
+        }
+        REQUIRE(replay_physics(&rt->bus,schedule,&remaining));
+    } else {
+        /* Default diagnostic order, independent of live cadence. */
+        for (unsigned j=0; j<rt->count; j++) {
+            uint32_t h=rt->records+704*j+32, table, target;
+            REQUIRE(load(rt,h+0x8c,4,&table) && table==0x507508 &&
+                    load(rt,table+12,4,&target) && target==0x2b7030 &&
+                    dispatch(rt,target,h,0));
+        }
     }
     W(rt->bucket+4,0);
     /* Scene enumeration charges one unit per list probe, including empty

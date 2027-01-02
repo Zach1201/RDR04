@@ -1,4 +1,9 @@
 /analysis/
+/android_tools/
+/ghidra_*_PUBLIC/
+/2Zai_Stuff/rdr-scene-broadphase-export/
+*.keystore
+*.p12
 *.iso
 *.zip
 **/bin/

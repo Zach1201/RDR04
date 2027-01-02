@@ -33,7 +33,36 @@ query errors discard query scratch, and a later bounded query can be attempted.
 
 ## Validation commands
 
-### Windows host
+### Portable ISO-free host validation (Windows/Linux)
+
+The portable path uses only the CMake host targets and their CTest suite. It
+requires PowerShell 7 (`pwsh`), CMake 3.16+, CTest, and a C11-capable Clang or
+GCC compiler. It does not invoke Python, inspect the ISO, or require an emulator.
+
+```powershell
+pwsh -NoProfile -File .\tools\validate_headless.ps1 -HostOnly -Generator Ninja -Compiler clang
+pwsh -NoProfile -File .\tests\test_validate_headless.ps1
+```
+
+On Ubuntu, install the host tools with:
+
+```sh
+sudo apt-get update
+sudo apt-get install --yes --no-install-recommends clang cmake ninja-build
+```
+
+On Windows, install LLVM, Ninja, CMake, and the Visual Studio C++ build tools
+(needed by Clang for linking), then run the commands above from PowerShell 7. `-CMake`, `-CTest`, `-Compiler`, `-Generator`, and `-BuildDir`
+allow non-default tool locations/configuration. The runner builds the static and
+shared C ABI smoke fixtures plus the contract fixture, then runs only CTest cases
+labeled `iso-free`; failures include the check name and child exit code. Android
+checks are explicitly skipped in `-HostOnly` mode.
+
+GitHub Actions runs this host suite on Windows and Ubuntu. Its Android ARM64
+cross-build step runs only if `ANDROID_NDK_HOME` or `ANDROID_NDK_ROOT` is
+configured; otherwise it reports a skip. Device execution is never requested.
+
+### Windows extended host suite
 
 For a serial ISO-free batch of the checks available on the current Windows host,
 run:
@@ -112,18 +141,66 @@ command-line parameters taking precedence:
 - `-BuildDir`, then `RDR_ANDROID_BUILD_DIR`, then
   `analysis/build-android-arm64`
 - `-Platform`, then `ANDROID_PLATFORM`, then `android-24`
+- `-Generator` explicitly selects a CMake generator when requested
 
-It configures `ANDROID_ABI=arm64-v8a`, builds the shared `librdr_android.so`
-and both static- and shared-linked C ABI smoke executables, then checks that
-those artifacts were produced. Missing NDK/toolchain or CMake dependencies
-report an explicit actionable error. To run both smoke executables on a
-connected device (including loading the built shared library), add
-`-RunOnDevice` and optionally `-Adb` / `-Serial`.
+On a clean Windows build with no explicit `-Generator` or `CMAKE_GENERATOR`,
+the validator selects `MinGW Makefiles` and the NDK's
+`prebuilt\windows-x86_64\bin\make.exe` when present. It leaves CMake's generator
+alone when one is explicitly selected or the build directory already contains a
+`CMakeCache.txt`. It configures `ANDROID_ABI=arm64-v8a`, builds the shared
+`librdr_android.so`, static- and shared-linked C ABI smoke executables, and the
+`rdr_api_contract` executable, then checks that all four artifacts were
+produced. Missing NDK/toolchain or CMake dependencies report an explicit
+actionable error. `-RunOnDevice` opts in to running the static smoke, contract,
+and shared-library smoke executables via adb; optionally pass `-Adb` / `-Serial`.
 
 The separate `tools/validate_android_api.ps1 -Zig C:\path\to\zig.exe` compiles
 all API/core sources as an Android-target AArch64 ELF relocatable object without
 requiring NDK libc headers; this checks cross-architecture compilation but is
 not a substitute for the NDK shared-library link above.
+
+### Physical-device validation
+
+The Samsung Galaxy S22 (SM-S901B, Android 16, API 36, `arm64-v8a`, 4096-byte
+pages) passed the static/shared smoke checks, contract executable and packaged
+JNI checks via ADB. The updated APK's JNI checks (runtime, contract, scheduled
+scene, file adapter and generated malformed-image rejection) passed twice using
+`app_process64`; the temporary APK copy was removed. The already-installed
+launcher was also started without reinstalling or changing app data. Filtered
+launcher and loader-boundary logs are saved under
+`analysis/diagnostics/device-*-*.log`.
+
+The updated activity adds an opt-in document picker that passes a selected
+read-only file descriptor to the native boot loader and bounded EE path. The
+connected S22 accepted the signed APK and a real 2.34-GB ISO. Device evidence
+shows stage-2 execution through 1,076,083 instructions, with syscall 60/61
+handling and a fail-closed stop at syscall 64 (`0x003CB224`). The captured log
+is `analysis/diagnostics/device-ee-stage2.log`. This does not prove a game boot,
+thread scheduling, or a game-loop address. See
+[README.md](README.md#diagnostic-apk-windows) for the build command and scope.
+An independent clean repeat is saved as
+`analysis/diagnostics/device-ee-stage2-repeat.log`; its five startup/EE records
+match the first run after timestamp and process-ID normalization.
+The formal launcher validator and Android NDK device checks also pass on the
+same S22: static public-ABI smoke, public-ABI contract, and shared-library
+smoke. Temporary test executables are removed after each run.
+
+### File descriptor adapter
+
+`android/posix_disc.c` borrows a read-only regular descriptor and exposes a
+bounded region through `Disc`. The owner keeps the file open and stable until
+the synchronous reads finish. The adapter checks the slice against `fstat`,
+uses 64-bit `pread` to preserve the cursor, retries up to eight interrupts
+and stages each read privately until it has all requested bytes. Reads above
+16 MiB fail. Archive decompression still uses separate scratch and output
+buffers; discard the decoded output on any failure.
+
+The diagnostic bridge links the existing archive helpers privately. Its
+Java fixture generates a small volume inside an offset file region and checks
+one plain and one raw-DEFLATE entry. It also checks malformed streams, invalid
+ranges, truncated extents, writable descriptor rejection and cursor preservation.
+This tests local regular files. It does not cover document providers, game
+startup, save storage or real disc access on Android.
 
 The host CMake test suite includes both a statically linked smoke executable and
 `rdr_api_shared_smoke`, which links against `rdr_android` itself. The generated
@@ -135,10 +212,15 @@ The project does not download packages or require Android Studio.
 - The smoke runtime is a synthetic host-service fixture. It does not boot the
   PS2 executable, load the copyrighted ISO, provide graphics/audio/storage,
   or implement gameplay initialization.
-- Runtime collision continues using the recovered sphere proxy. Scene-query
-  enumeration and traversal stay bounded and fail closed; unresolved
-  `002B1D88` traversal and broadphase callbacks are not wired or reclassified
-  as verified.
+- Public handles select the sphere proxy and checked `+0/+6` record heads.
+  The private C runtime also accepts a host-owned `SceneSource`. It borrows
+  stable memory for checked `+0/+6` and `+20` lists, guest transforms, mesh
+  traversal and the observed nested capsule layout. The direct query uses
+  the supplied filters. Scheduled motion supplies the `00468D98` filters.
+  Manager lists and the 44-byte result are staged privately. The observer
+  receives provisional diagnostics; only a successful final hit commits output.
+  Unsupported selected `+44/+54` sources, traversal repeats and a retained
+  hit on a zero walker return fail closed. No guest bus crosses the public ABI.
 - Impact is still an explicit absent hook; damage, effects, audio, rendering,
   and gameplay semantics are not guessed.
 - The synthetic scene's prepare/notify/post/finish hooks are deliberately

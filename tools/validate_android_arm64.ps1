@@ -5,7 +5,8 @@ param(
     [string]$Platform,
     [switch]$RunOnDevice,
     [string]$Adb = 'adb',
-    [string]$Serial
+    [string]$Serial,
+    [string]$Generator
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot\..").Path
@@ -47,13 +48,26 @@ if ($Platform -notmatch '^android-[0-9]+$') {
     throw "Invalid Android platform '$Platform'. Use the NDK form android-<API>, for example android-24."
 }
 
-& $cmakeExe -S $root -B $BuildDir `
-    "-DCMAKE_TOOLCHAIN_FILE=$toolchain" `
-    '-DANDROID_ABI=arm64-v8a' "-DANDROID_PLATFORM=$Platform" `
-    '-DCMAKE_BUILD_TYPE=Release' '-DBUILD_TESTING=OFF'
+$configureArgs = @(
+    '-S', $root, '-B', $BuildDir,
+    "-DCMAKE_TOOLCHAIN_FILE=$toolchain",
+    '-DANDROID_ABI=arm64-v8a', "-DANDROID_PLATFORM=$Platform",
+    '-DCMAKE_BUILD_TYPE=Release', '-DBUILD_TESTING=OFF'
+)
+$cacheFile = Join-Path $BuildDir 'CMakeCache.txt'
+$alreadyConfigured = Test-Path -LiteralPath $cacheFile -PathType Leaf
+if ($Generator) {
+    $configureArgs += @('-G', $Generator)
+} elseif (!$alreadyConfigured -and !$env:CMAKE_GENERATOR -and $env:OS -eq 'Windows_NT') {
+    $ndkMake = Join-Path $Ndk 'prebuilt\windows-x86_64\bin\make.exe'
+    if (Test-Path -LiteralPath $ndkMake -PathType Leaf) {
+        $configureArgs += @('-G', 'MinGW Makefiles', "-DCMAKE_MAKE_PROGRAM=$ndkMake")
+    }
+}
+& $cmakeExe @configureArgs
 if ($LASTEXITCODE) { throw 'Android ARM64 CMake configure failed.' }
-& $cmakeExe --build $BuildDir --config Release --target rdr_android rdr_api_smoke rdr_api_shared_smoke
-if ($LASTEXITCODE) { throw 'Android ARM64 library/smoke cross-compilation failed.' }
+& $cmakeExe --build $BuildDir --config Release --target rdr_android rdr_api_smoke rdr_api_shared_smoke rdr_api_contract
+if ($LASTEXITCODE) { throw 'Android ARM64 library/smoke/contract cross-compilation failed.' }
 
 function Get-UniqueArtifact([string]$Name) {
     $artifactsFound = @(Get-ChildItem -LiteralPath $BuildDir -Filter $Name -File -Recurse -ErrorAction SilentlyContinue)
@@ -66,10 +80,11 @@ function Get-UniqueArtifact([string]$Name) {
 $library = Get-UniqueArtifact 'librdr_android.so'
 $staticSmoke = Get-UniqueArtifact 'rdr_api_smoke'
 $sharedSmoke = Get-UniqueArtifact 'rdr_api_shared_smoke'
-if (!$library -or !$staticSmoke -or !$sharedSmoke) {
-    throw "Android build completed without all expected artifacts (librdr_android.so, rdr_api_smoke, rdr_api_shared_smoke) under $BuildDir."
+$contract = Get-UniqueArtifact 'rdr_api_contract'
+if (!$library -or !$staticSmoke -or !$sharedSmoke -or !$contract) {
+    throw "Android build completed without all expected artifacts (librdr_android.so, rdr_api_smoke, rdr_api_shared_smoke, rdr_api_contract) under $BuildDir."
 }
-Write-Output "PASS Android NDK shared-library build: arm64-v8a ($Platform); librdr_android.so and both C ABI smoke executables produced"
+Write-Output "PASS Android NDK build: arm64-v8a ($Platform); shared library, both C ABI smoke executables, and contract executable produced"
 
 if ($RunOnDevice) {
     if (!(Get-Command $Adb -ErrorAction SilentlyContinue)) {
@@ -84,20 +99,38 @@ if ($RunOnDevice) {
     $adbArgs = @()
     if ($Serial) { $adbArgs += @('-s',$Serial) }
 
-    & $Adb @adbArgs push $staticSmoke /data/local/tmp/rdr_api_smoke
-    if ($LASTEXITCODE) { throw 'Could not push static-linked smoke executable to the Android device.' }
-    & $Adb @adbArgs shell chmod 755 /data/local/tmp/rdr_api_smoke
-    if ($LASTEXITCODE) { throw 'Could not mark static-linked smoke executable as runnable.' }
-    & $Adb @adbArgs shell /data/local/tmp/rdr_api_smoke
-    if ($LASTEXITCODE) { throw 'Android static-linked public API smoke test failed.' }
+    $remote = '/data/local/tmp/rdr04-' + [Guid]::NewGuid().ToString('N')
+    & $Adb @adbArgs shell mkdir $remote
+    if ($LASTEXITCODE) { throw 'Could not create temporary Android test directory.' }
+    try {
+        & $Adb @adbArgs push $staticSmoke "$remote/rdr_api_smoke"
+        if ($LASTEXITCODE) { throw 'Could not push static-linked smoke executable to the Android device.' }
+        & $Adb @adbArgs shell chmod 700 "$remote/rdr_api_smoke"
+        if ($LASTEXITCODE) { throw 'Could not mark static-linked smoke executable as runnable.' }
+        & $Adb @adbArgs shell "$remote/rdr_api_smoke"
+        if ($LASTEXITCODE) { throw 'Android static-linked public API smoke test failed.' }
 
-    & $Adb @adbArgs push $library /data/local/tmp/librdr_android.so
-    if ($LASTEXITCODE) { throw 'Could not push librdr_android.so to the Android device.' }
-    & $Adb @adbArgs push $sharedSmoke /data/local/tmp/rdr_api_shared_smoke
-    if ($LASTEXITCODE) { throw 'Could not push shared-library smoke executable to the Android device.' }
-    & $Adb @adbArgs shell chmod 755 /data/local/tmp/rdr_api_shared_smoke
-    if ($LASTEXITCODE) { throw 'Could not mark shared-library smoke executable as runnable.' }
-    & $Adb @adbArgs shell 'LD_LIBRARY_PATH=/data/local/tmp /data/local/tmp/rdr_api_shared_smoke'
-    if ($LASTEXITCODE) { throw 'Android shared-library public API smoke test failed.' }
-    Write-Output 'PASS Android device public API smoke: static and shared-library links'
+        & $Adb @adbArgs push $contract "$remote/rdr_api_contract"
+        if ($LASTEXITCODE) { throw 'Could not push contract executable to the Android device.' }
+        & $Adb @adbArgs shell chmod 700 "$remote/rdr_api_contract"
+        if ($LASTEXITCODE) { throw 'Could not mark contract executable as runnable.' }
+        & $Adb @adbArgs shell "$remote/rdr_api_contract"
+        if ($LASTEXITCODE) { throw 'Android public API contract test failed.' }
+
+        & $Adb @adbArgs push $library "$remote/librdr_android.so"
+        if ($LASTEXITCODE) { throw 'Could not push librdr_android.so to the Android device.' }
+        & $Adb @adbArgs push $sharedSmoke "$remote/rdr_api_shared_smoke"
+        if ($LASTEXITCODE) { throw 'Could not push shared-library smoke executable to the Android device.' }
+        & $Adb @adbArgs shell chmod 700 "$remote/rdr_api_shared_smoke"
+        if ($LASTEXITCODE) { throw 'Could not mark shared-library smoke executable as runnable.' }
+        & $Adb @adbArgs shell "LD_LIBRARY_PATH=$remote $remote/rdr_api_shared_smoke"
+        if ($LASTEXITCODE) { throw 'Android shared-library public API smoke test failed.' }
+    } finally {
+        & $Adb @adbArgs shell rm -f "$remote/rdr_api_smoke" "$remote/rdr_api_contract" `
+            "$remote/librdr_android.so" "$remote/rdr_api_shared_smoke"
+        $removeFailed = $LASTEXITCODE
+        & $Adb @adbArgs shell rmdir $remote
+        if ($LASTEXITCODE -or $removeFailed) { throw "Android test cleanup failed: $remote" }
+    }
+    Write-Output 'PASS Android device public API: static smoke, contract and shared-library smoke'
 }

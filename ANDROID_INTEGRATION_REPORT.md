@@ -21,8 +21,8 @@ non-null caller address is mapped, so callers must supply real storage matching
 the declared capacities. Guest addresses remain checked 32-bit data; no guest
 address is called as a host function pointer.
 
-`CMakeLists.txt` defines `rdr_core`, `rdr_api`, `rdr_android`, `rdr_api_smoke`
-and `rdr_api_shared_smoke`. Windows host validation is
+`CMakeLists.txt` defines `rdr_core`, `rdr_api`, `rdr_android`, `rdr_api_smoke`,
+`rdr_api_shared_smoke`, and `rdr_api_contract`. Windows host validation is
 `tools/validate_host_smoke.ps1`;
 Android NDK cross-compilation is `tools/validate_android_arm64.ps1`. The
 standalone `tools/validate_android_api.ps1` checks an Android-target AArch64
@@ -37,34 +37,39 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\validate_android_arm
 
 Set `ZIG`, `ANDROID_NDK_HOME`/`ANDROID_NDK_ROOT`, `CMAKE`,
 `RDR_ANDROID_BUILD_DIR`, or `ANDROID_PLATFORM`, or pass `-Zig`, `-Ndk`,
-`-CMake`, `-BuildDir`, and `-Platform` as appropriate. The Android target uses
-`arm64-v8a` and API 24 by default. The validator checks that the shared library
-and both smoke executables were produced. `-RunOnDevice` optionally runs both
-the static-linked and shared-library-linked smoke binaries with adb. If CMake is
-unavailable, the host script falls back to the same Zig/Clang-built public API
-smoke executable and a host shared library.
+`-CMake`, `-BuildDir`, `-Platform`, and `-Generator` as appropriate. The Android target uses
+`arm64-v8a` and API 24 by default. On a clean Windows build with no explicit
+`-Generator` or `CMAKE_GENERATOR`, the validator uses `MinGW Makefiles` with the
+NDK's `prebuilt\windows-x86_64\bin\make.exe` when present; it does not choose
+a generator over an explicit selection or a build directory that already has a
+CMake cache. The validator checks the shared library, both smoke executables,
+and `rdr_api_contract`. `-RunOnDevice` optionally runs the static smoke,
+contract, and shared-library smoke binaries with adb. If CMake is unavailable,
+the host script falls back to the same Zig/Clang-built public API smoke
+executable and a host shared library.
 
 ## Tested architectures and limitations
 
 - **Windows x86_64 host:** Zig 0.14.1 compiled a host shared DLL and ran the
-  public API smoke fixture without ISO, emulator or network access. The CMake
-  path additionally runs a smoke executable linked against `rdr_android`
-  itself; CMake was unavailable in this environment, so that link target could
-  not be executed here.
+  public API smoke fixture without ISO, emulator or network access. At the time
+  of this original report CMake was unavailable, so the host CMake link target
+  could not be executed; the later NDK build validation is recorded below.
 - **Android-target AArch64:** Zig compiled the complete ABI/core to a
   little-endian ELF64 relocatable object. Existing validation also exercised
   freestanding Android ARM64 replay/query objects and matched the emulated
   ARM64 replay byte-for-byte.
-- **Not tested here:** Android NDK CMake link, physical Android execution,
-  JNI/Java packaging, or game startup. This environment has neither CMake nor
-  an Android NDK; the scripts report actionable setup instructions.
+- **Not tested at the time of this original report:** Android NDK CMake link,
+  physical Android execution, JNI/Java packaging, or game startup. The subsequent
+  NDK cross-build, physical device run and Java/JNI packaging checks are noted
+  below. Game startup remains untested.
 
 The synthetic runtime uses the established sphere proxy. Scene prepare/notify/
 post/finish fixture hooks remain no-op synthetic host services; the impact
 callback remains absent. Graphics, audio, storage, damage/effects and gameplay
-semantics are not guessed. The unresolved `002B1D88` traversal and unresolved
-broadphase callbacks remain disconnected and unverified. Full scope is in
-`ANDROID_RUNTIME.md`.
+semantics are not guessed. Runtime enumeration now uses the checked
+record-head (`+0/+6`) broadphase stage through a synthetic adapter; the
+manager-array stages and unresolved `002B1D88` traversal remain disconnected
+and unverified. Full scope is in `ANDROID_RUNTIME.md`.
 
 ## Changed source/documentation files
 
@@ -200,3 +205,32 @@ With no NDK configured, `tools/validate_android_arm64.ps1` exited nonzero with:
 ```text
 Android NDK not found. Install the Android NDK and pass -Ndk C:\path\to\ndk or set ANDROID_NDK_HOME (or ANDROID_NDK_ROOT).
 ```
+
+## Current Windows NDK build validation
+
+A clean Windows ARM64 cross-build with local Android NDK r30 and CMake 4.5.2
+completed in `analysis/copilot-android-build`. The validator selected
+`MinGW Makefiles` and the NDK's Windows `make.exe`; it produced `librdr_android.so`,
+`rdr_api_smoke`, `rdr_api_shared_smoke`, and `rdr_api_contract`. The offline fake
+validator suite passed all 16 tests. No adb or device was used for this build.
+
+## Physical-device and package checks
+
+A second clean build in `analysis/diagnostics-native-validation` passed
+`validate_android_arm64.ps1 -RunOnDevice` on a Samsung Galaxy S22 (SM-S901B,
+Android 16, API 36, `arm64-v8a`, 4096-byte pages). Static smoke, contract,
+shared-library smoke and device file cleanup succeeded together.
+
+`tools/build_diagnostics_apk.py --run-on-device` verified the APK signature,
+16 KiB ELF and ZIP alignment, exported symbols, library dependency, launcher
+metadata and packaging. Android's shell launched the signed APK's Java class,
+which ran the shared smoke, contract and file access checks twice through
+JNI. The test removed the temporary APK. The standalone `rdr_posix_disc_test`
+also passed on Android, including a forced short read after file truncation.
+
+After the no-install tests, `tools/validate_diagnostics_launcher.ps1 -Install`
+installed and started the approved diagnostic app. Android confirmed a focused
+and resumed `DiagnosticsActivity` on the S22. The launcher script's 14 offline
+tests passed. The visible button and in-app results have not been verified.
+The device uses 4 KiB pages. Linux sparse-file coverage above 4 GiB was
+cross-compiled on Windows and awaits execution on a Linux host.

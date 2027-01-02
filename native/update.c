@@ -103,6 +103,23 @@ int update_registered(const UpdateBus *bus, uint32_t wrapper) {
            invoke(bus, manager, 0x84, 0x0c, 0) && queue_update(bus, wrapper);
 }
 
+int consume_clock_override(ClockOverride *clock, float scaled) {
+    if (!clock || clock->pending>255) return -1;
+    if (!clock->pending) return 0;
+    float sum=clock->accumulated+scaled,selected=clock->nominal;
+    if (!(sum>=-FLT_MAX && sum<=FLT_MAX)) return -1;
+    if (!clock->busy && selected==0) {
+        if (!(clock->rate>0 && clock->rate<=FLT_MAX)) return -1;
+        selected=1.0f/clock->rate;
+    }
+    if (!(selected>=-FLT_MAX && selected<=FLT_MAX)) return -1;
+    clock->scaled=scaled;
+    clock->accumulated=sum;
+    clock->pending=0;
+    clock->published=selected;
+    return 1;
+}
+
 int finish_clock(UpdateClock *clock, float minimum, float maximum) {
     if (!clock || !(minimum > 0 && minimum <= maximum && maximum <= FLT_MAX))
         return 0;

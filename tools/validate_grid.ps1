@@ -63,12 +63,14 @@ function Grid-Case([single]$x,[single]$z,[int]$old,[int]$want,[string]$mode) {
     Put 0x8034 0xa000
     Put 0x80e0 0x9000
     Half 0x80dc 12
+    Half 0x8024 4
     foreach ($j in 0..11) {
         Half (0x9000+10*$j) 65535
         Half (0x9006+10*$j) 65535
     }
     Put 0x8008 0xb000
     Put 0x800c 0xb100
+    Half 0x8004 8
     Put 0x8090 0xb200
     Put 0x8094 0xb300
     FloatAt 0x80bc 25
@@ -109,9 +111,11 @@ function Grid-Case([single]$x,[single]$z,[int]$old,[int]$want,[string]$mode) {
     if ($mode -eq 'middle') {
         Half (0x9000+10*$old) 0
         Half 0xa000 1
+        Half 0xa002 65535
+        Half 0xa580 65535
+        Half 0xa582 1
         Half 0xa2c2 0
         Half 0xa2c0 2
-        Half 0xa582 1
         Half 0x8026 3
     }
     if ($mode -in 'middle','secondary','occupied') {

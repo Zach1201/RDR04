@@ -98,6 +98,7 @@ Listing timed-holder 0x2b7030 0x2b7250
 Listing body-init 0x3ed3b8 0x3ed420
 Listing body-step 0x3edd08 0x3ede40
 Listing body-integrate 0x3ede40 0x3ee020
+Listing body-partial 0x3ee270 0x3ee3e0
 Listing submit 0x150388 0x1503a8
 Listing queue 0x151540 0x15158c
 
@@ -134,6 +135,8 @@ $edges = [ordered]@{
     0x4d8830=0x25b078; 0x46ddac=0x2b2e60; 0x456fd0=0x191008
     0x456ff4=0x190a28; 0x4573a8=0x191008; 0x4573c8=0x190a28
     0x458ac8=0x4566d8
+    0x45680c=0x3eed68; 0x456918=0x3eed68; 0x456924=0x3ee270
+    0x456e20=0x3edd08; 0x468cf4=0x3edd08; 0x468d84=0x3edd08
 }
 foreach ($slot in @(
     @(0x50e2a4,0x4589f8), @(0x50e2e0,0x454168), @(0x50ea8c,0x46d958),
@@ -269,7 +272,8 @@ $stepInstruction = {
             $r[$d] = $low
         }
         33 { $r[$t] = [BitConverter]::ToInt16($ram,$addr) }
-        35 { $r[$t] = [BitConverter]::ToUInt32($ram,$addr) }
+        # EE LW sign-extends the low word; BLEZ/BLEZL compare signed counts.
+        35 { $r[$t] = [BitConverter]::ToInt32($ram,$addr) }
         36 { $r[$t] = $ram[$addr] }
         37 { $r[$t] = [BitConverter]::ToUInt16($ram,$addr) }
         40 { $ram[$addr] = $r[$t] -band 255 }
@@ -367,6 +371,13 @@ if ($bits -ne 0x31690453 -or (Word 0x25f9b8) -ne (Word 0x236948) `
     throw 'Unexpected EE timing scale'
 }
 'PASS both clock conversions use approximately 1/294912000 seconds per tick'
+
+if (Test-Path -LiteralPath "$dir\cadence-o2q6yicr") {
+    & py -3 -B "$PSScriptRoot\check_loop_cadence.py"
+    if ($LASTEXITCODE) { throw 'Private NTSC loop timing replay failed' }
+} else {
+    'SKIP live timing replay (private cadence-o2q6yicr absent)'
+}
 
 # Search aligned instructions by low halfword. This is intentionally a
 # candidate list: computed pointers and bulk writes need runtime tracing.

@@ -5,6 +5,7 @@ Execute its table initializer too. Check the clipped point and, when invoked
 through the cross-target bridge, the entering plane direction written to a3.
 """
 import ctypes
+import json
 import math
 import random
 import struct
@@ -63,7 +64,24 @@ class Memory:
         return tuple(value(self.read(address + 4 * i, 4)) for i in range(count))
 
 
-def run_mips(image, lower, upper, start, end):
+def chop(x):
+    rounded = f32(x)
+    return value(bits(rounded)-1) if abs(rounded)>abs(x) else rounded
+
+
+def clip_add(a,b):
+    # One alignment guard bit. Derive the retained precision from frexp
+    # independently of the C adapter's binary32 mantissa mask.
+    if abs(a)<abs(b):
+        a,b=b,a
+    if b:
+        fraction, exponent = math.frexp(b)
+        keep = min(24,25+exponent-math.frexp(a)[1])
+        b = math.ldexp(math.trunc(math.ldexp(fraction,keep)),exponent-keep)
+    return chop(a+b)
+
+
+def run_mips(image, lower, upper, start, end, *, clipped=False):
     mem = Memory(image)
     box, segment, point, direction = 0x1000, 0x2000, 0x3000, 0x4000
     for address, values in ((box, lower + upper), (segment, (0,) + start + end)):
@@ -84,7 +102,7 @@ def run_mips(image, lower, upper, start, end):
     r[4], r[5], r[6], r[7], r[29], r[31] = (
         box, segment, point, direction, 0x7FF000, RETURN
     )
-    execute_words(mem, r, START)
+    execute_words(mem, r, START, clipped=clipped)
     return bool(r[2]), mem.floats(point, 3), mem.floats(direction, 3)
 
 
@@ -112,10 +130,15 @@ def packed_transform(mem, r):
         mem.write(r[6]+4*i,4,bits(v))
 
 
-def execute_words(mem, r, entry, stops=(RETURN,), *, f12=0.0, budget=1000):
+def execute_words(mem, r, entry, stops=(RETURN,), *, f12=0.0, budget=1000, clipped=False,
+                  registers=None):
     """Bounded low-address geometry fixtures, not a general EE emulator."""
-    f = [0.0] * 32
-    f[12] = f32(f12)
+    if registers is None:
+        f = [0.0] * 32
+        f[12] = f32(f12)
+    else:
+        # Resume at a call boundary with the saved scalar register file.
+        f = registers
     acc = None
     cond = False
     pc, nxt = entry, entry + 4
@@ -172,11 +195,13 @@ def execute_words(mem, r, entry, stops=(RETURN,), *, f12=0.0, budget=1000):
                 r[rd] = (r[rs] * r[rt]) & MASK
             else:
                 raise ValueError(f"special {fn:02x} at {pc:08x}")
-        elif op == 1:                       # bltz
-            if rt != 0:
+        elif op == 1:                       # bltz / bltzl
+            if rt not in (0,2):
                 raise ValueError(f"regimm {rt} at {pc:08x}")
             if signed(r[rs]) < 0:
                 jump = nxt + 4 * simm
+            elif rt == 2:
+                nxt += 4
         elif op == 3:                       # jal
             r[31] = pc + 8
             jump = ((pc + 4) & 0xf0000000) | ((word & 0x3ffffff) << 2)
@@ -186,6 +211,9 @@ def execute_words(mem, r, entry, stops=(RETURN,), *, f12=0.0, budget=1000):
                 jump = nxt + 4 * simm
             elif op >= 20:
                 nxt += 4
+        elif op == 6 and rt == 0:            # blez, signed 32-bit fixture counts
+            if signed(r[rs]) <= 0:
+                jump = nxt + 4 * simm
         elif op == 8 or op == 9:            # addi / addiu
             r[rt] = (r[rs] + simm) & MASK
         elif op == 10:                      # slti
@@ -196,6 +224,8 @@ def execute_words(mem, r, entry, stops=(RETURN,), *, f12=0.0, budget=1000):
             r[rt] = r[rs] & imm
         elif op == 13:
             r[rt] = r[rs] | imm
+        elif op == 14:
+            r[rt] = r[rs] ^ imm
         elif op == 15:                      # lui
             r[rt] = imm << 16
         elif op == 17:
@@ -219,22 +249,29 @@ def execute_words(mem, r, entry, stops=(RETURN,), *, f12=0.0, budget=1000):
             elif fmt == 16:
                 ft = rt
                 if fn == 0x00:
-                    f[fd] = f32(f[fs] + f[ft])
+                    f[fd] = clip_add(f[fs],f[ft]) if clipped else f32(f[fs] + f[ft])
                 elif fn == 0x01:
-                    f[fd] = f32(f[fs] - f[ft])
+                    f[fd] = clip_add(f[fs],-f[ft]) if clipped else f32(f[fs] - f[ft])
                 elif fn == 0x02:
-                    f[fd] = f32(f[fs] * f[ft])
+                    f[fd] = (chop if clipped else f32)(f[fs] * f[ft])
                 elif fn == 0x03:
                     f[fd] = f32(f[fs] / f[ft])
+                elif fn == 0x04:
+                    f[fd] = f32(math.sqrt(f[ft]))
+                elif fn == 0x05:
+                    f[fd] = abs(f[fs])
+                elif fn == 0x16:           # rsqrt.s, positive finite corpus only
+                    f[fd] = f32(f[fs]/f32(math.sqrt(f[ft])))
                 elif fn == 0x06:
                     f[fd] = f[fs]
                 elif fn == 0x07:
                     f[fd] = -f[fs]
                 elif fn == 0x1A:           # mula.s
-                    acc = f32(f[fs]*f[ft])
+                    acc = (chop if clipped else f32)(f[fs]*f[ft])
                 elif fn in (0x1C, 0x1E) and acc is not None:
                     # Separate float32 rounds; exact on the bounded integer corpus.
-                    result = f32(acc + f32(f[fs]*f[ft]))
+                    result = (clip_add(acc,chop(f[fs]*f[ft])) if clipped else
+                              f32(acc + f32(f[fs]*f[ft])))
                     if fn == 0x1E:         # madda.s
                         acc = result
                     else:                  # madd.s
@@ -291,8 +328,69 @@ def native_box(dll, lower, upper, start, end):
     return status, struct.unpack("<5f", out.raw)
 
 
+def live_clips(invoke, image):
+    """Compare live output words, independent of the interpreter's rounding model."""
+    def compare(frame):
+        words = frame["root_words"][:6]+frame["local"][1:]
+        packet = struct.pack("<12I",*words)
+        expected = struct.pack("<6I",*frame["trace"][8:11],*frame["trace"][16:19])
+        case = [tuple(map(value,words[i:i+3])) for i in range(0,12,3)]
+        hit, point, normal = run_mips(image,*case,clipped=True)
+        check(hit and struct.pack("<6f",*point,*normal)==expected, "EE clipped scratch")
+        status,data = invoke("probe_entry",packet,b"\xcd"*32)
+        check(status==1 and data[0].raw==packet and data[1].raw[8:]==expected,
+              f"live entry {frame['candidate']:08X}")
+
+    for name,tick,leaf in (("scene-f_fnjtne",3461,0x116d500),
+                           ("scene-vkdhcpa1",3464,0x116d500),
+                           ("scene-eh7dhrq1",4800,0x116a2c8)):
+        # Register panes: sp=01F7F4E0, v0=1 at 002ACBB4 and leaf at 002ACC44.
+        pair = []
+        for file,pc in (("first-stop.json",0x2acbb4),("paused.json",0x2acc44)):
+            stop=json.loads((ROOT/"analysis"/name/file).read_text())
+            state,f=stop["values"],stop["clipped"]
+            check(state["counter"]==state["counter_end"]==tick and
+                  state["manager"]==0xdcd0b0 and f["requested_pc"]==pc and
+                  f["query_sp"]==0x1f7f600 and f["query_ra"]==0x31a814 and
+                  f["candidate"]==0x1164930 and not f["start_path"],"clip pairing")
+            pair.append(f)
+        before,after=pair
+        check(all(before[k]==after[k] for k in ("world","local","root","root_words",
+                  "record","counters")) and before["trace"][:19]==after["trace"][:19],
+              "entry inputs changed")
+        compare(before)
+        trace=after["trace"]
+        rows=after["selector_path"]
+        check(1<=len(rows)<=32 and rows[-1][0]==leaf and rows[0]==[after["root"],*after["root_words"]]
+              and trace[8:11]==trace[24:27] and trace[16:19]==trace[28:31],
+              "clipped path and preserved scratch")
+        bias=after["counters"][6]
+        selector=[bits(clip_add(value(x),value(d)*value(bias)*0.5))
+                  for x,d in zip(trace[8:11],trace[16:19])]
+        check(trace[20:23]==selector,"biased selector")
+        nodes=(struct.pack("<I",len(rows))+b"".join(struct.pack("<9I",*row)
+                                                     for row in rows)).ljust(1156,b"\0")
+        segment=struct.pack("<7I",*after["local"][1:],bias)
+        for extra in (1,0):
+            sentinel=b"\xcd"*16
+            status,data=invoke("probe_segment_leaf",nodes,segment,
+                               struct.pack("<I",len(rows)+extra),sentinel)
+            expected=struct.pack("<4I",*trace[8:11],leaf) if extra else sentinel
+            check(status==(1 if extra else -1) and
+                  [v.raw for v in data]==[nodes,segment,bytes(4),expected],
+                  f"{name}: clipped selection or budget")
+        print(f"PASS {name} tick {tick}: exact clipped point, direction, selector, "
+              f"leaf {leaf:08X} and short-budget rejection")
+    for i in (6,7,8):
+        stop=json.loads((ROOT/"analysis/scene-2v0qr7ex"/f"query-{i}.json").read_text())
+        compare(stop["candidate_frame"])
+    print("PASS three full-query outside starts: all 18 retained point/direction words")
+
+
 def main(invoke=None):
     image = (ROOT / "analysis" / "stage2.bin").read_bytes()
+    if invoke:
+        live_clips(invoke,image)
     dll = ctypes.CDLL(str(ROOT / "analysis" / "geometry-test.dll"))
     cases = [
         ((-1, -2, -3), (2, 3, 4), (-2, 0, 0), (4, 0, 0)),
@@ -323,11 +421,12 @@ def main(invoke=None):
         lower, upper, start, end = case
         mips_status, mips_point, direction = run_mips(image, lower, upper, start, end)
         if invoke:
+            clipped, point, normal = run_mips(image,*case,clipped=True)
             packet = struct.pack("<12f",*lower,*upper,*start,*end)
             sentinel = b"\xcd"*32
             status,data = invoke("probe_entry",packet,sentinel)
-            check(status == int(mips_status) and data[0].raw == packet, "entry status")
-            check(data[1].raw[8:] == struct.pack("<6f",*mips_point,*direction)
+            check(status == int(clipped) and data[0].raw == packet, "entry status")
+            check(data[1].raw[8:] == struct.pack("<6f",*point,*normal)
                   if status else data[1].raw == sentinel, f"entry point/direction {case}")
         native_status, native = native_box(dll, lower, upper, start, end)
         check(mips_status == (native_status == 1), f"status mismatch: {case}")

@@ -153,27 +153,48 @@ static void init_derived(uint32_t body, uint32_t linear, uint32_t angular) {
 
 static int derived_cases(void) {
     const uint32_t body=0x2000;
-    init_derived(body,0,0);
-    ram[body+0x1a0]=0;
+    static const float rotated[] = {0.6f,0.8f,0,-0.8f,0.6f,0,0,0,1};
     uint32_t service;
-    if (!step_derived_pre_service(&bus,body,0.03125f,&service) || service) return 0;
-    printf("inactive %08X",service);
-    for (unsigned off=0x28; off<=0x54; off+=4)
-        printf(" %08X",ram[body+off] |
-               ((uint32_t)ram[body+off+1]<<8) |
-               ((uint32_t)ram[body+off+2]<<16) |
-               ((uint32_t)ram[body+off+3]<<24));
-    putchar('\n');
-    for (unsigned linear=0; linear<4; linear++) {
-        for (unsigned angular=0; angular<4; angular++) {
-            init_derived(body,linear,angular);
+    for (unsigned variant=0; variant<3; variant++) {
+        for (int linear=-1; linear<4; linear++) {
+          for (int angular=-1; angular<4; angular++) {
+            init_derived(body,(uint32_t)linear,(uint32_t)angular);
+            put(body+0x1a0,variant==1);
+            if (variant==2)
+                for (unsigned i=0; i<9; i++) derived_float(body+0x60+4*i,rotated[i]);
             if (!step_derived_pre_service(&bus,body,0.03125f,&service)) return 0;
-            printf("%u %u %08X",linear,angular,service);
+            printf("%u %d %d %08X",variant,linear,angular,service);
             for (unsigned off=0x28; off<=0x54; off+=4)
                 printf(" %08X",ram[body+off] |
                        ((uint32_t)ram[body+off+1]<<8) |
                        ((uint32_t)ram[body+off+2]<<16) |
                        ((uint32_t)ram[body+off+3]<<24));
+            putchar('\n');
+          }
+        }
+    }
+    return 1;
+}
+
+static int angular_cases(void) {
+    const uint32_t body=0x2000;
+    for (unsigned solver=0; solver<2; solver++) {
+        for (int angular=-1; angular<=3; angular++) {
+            float delta[3];
+            init_derived(body,0,(uint32_t)angular);
+            put(body+0x1ac,0x513d10);
+            put(body+0x1a0,solver);
+            derived_float(body+0x24,0.5f);
+            for (unsigned i=0; i<3; i++)
+                derived_float(body+0xcc+4*i,(i+1)*0x1p-15f);
+            if (!step_derived_angular(&bus,body,0x1p-12f,delta)) return 0;
+            printf("%u %d",solver,angular);
+            for (unsigned i=0; i<3; i++) printf(" %08X",bits(delta[i]));
+            for (unsigned i=0; i<0x1d0; i+=4) {
+                uint32_t word;
+                if (!load(ram,body+i,4,&word)) return 0;
+                printf(" %08X",word);
+            }
             putchar('\n');
         }
     }
@@ -272,6 +293,7 @@ int main(int argc, char **argv) {
     fclose(file);
     bus = (UpdateBus){ram, load, dispatch, store_word, store_small};
     if (argc == 3 && !strcmp(argv[2],"derived")) return derived_cases() ? 0 : 23;
+    if (argc == 3 && !strcmp(argv[2],"angular")) return angular_cases() ? 0 : 24;
     if (argc == 3 && !strcmp(argv[2],"services")) return service_cases() ? 0 : 24;
     if (argc == 4) {
         FILE *in = fopen(argv[2], "rb"), *out = fopen(argv[3], "wb");

@@ -130,12 +130,11 @@ does not call guest addresses or claim full collision equivalence.
 `native/geometry.c` now exposes the recovered scene-query vertical slice:
 `scene_query` keeps list enumeration, object-frame conversion, per-candidate
 limit reload, narrow-phase acceptance, publication and final published-word
-result separate. `native/runtime.c` supplies a cycle-bounded membership walk
+result separate. With no scene binding, `native/runtime.c` supplies a cycle-bounded membership walk
 over the manager heads, checked host hooks for the unresolved services and the
 existing sphere proxy as the object-frame narrow phase. It returns the nearest
 published hit, zero for a bounded miss, and -1 for an unmapped, malformed or
-budget-exhausted path. The unresolved impact hook remains null, so no impact,
-damage or effect behavior is invented. `validate_native.ps1` and
+budget-exhausted path. The proxy leaves the impact hook null. `validate_native.ps1` and
 `validate_runtime.ps1` now compile and link this path for Windows and Android
 AArch64; the query fixture covers hit, miss, nearest-point output and
 invalid-target rejection.
@@ -152,8 +151,10 @@ query scratch on error, including failures after a partial publication.
 recovered `002BD528` ordering. It processes record heads `+0` and `+6`, then
 manager-array sources `+44`, `+54`, and `+20`, applying the predicate before
 the category post-filter. Explicit callbacks own source decoding and
-quantized-index calculation. The boundary is tested but is not wired into the
-synthetic runtime or `scene_query`.
+quantized-index calculation. The synthetic adapter consumes the record-head
+(`+0/+6`) stage. `native/scene.c` adds a read-only adapter for `+0/+6` and
+`+20` sources. Only explicitly bound core instances use it. It rejects
+selected populated `+44/+54` heads and unconfirmed mesh exits.
 
 `validate_geometry.ps1` also runs offline EE checks for all five aligned
 source-index calculations and 99 loop cases from `002BD528`. These cover
@@ -175,8 +176,18 @@ against per-pool capacities and evaluates each decoded candidate in the
 walk. Both probes are test-only. The paired `scene-abwt5i__` replay matched
 five grid rows, 35 source inputs and four accepted `+1C` indices. A separate
 return snapshot reproduced one `+30` and six `+1C` entries. Populated live
-`+40/+50` lists and runtime integration remain open.
+`+40/+50` lists and full runtime integration remain open; only the proven
+record-head stage is connected to the synthetic enumerator.
 See `analysis/scene-broadphase-2bd528.md` for table-specific evidence.
+
+The additive host-only helpers `geometry_box_contains` and
+`geometry_next_child` expose the recovered containment and slab exit
+boundaries without selecting a runtime child or changing `scene_query`.
+`scripts/check_scene_captures.py` validates the copied traversal captures;
+`tools/validate_scene_broadphase.ps1` runs that evidence check alongside the
+existing broadphase loop, index and capture checks. The exported Z.ai C
+differential fixture remains archived under `2Zai_Stuff/` because its older
+callback ABI and leaf-capacity contract are incompatible with this checkout.
 
 `00472A70`/`004729D8` publication is now translated separately: the accepted
 point is copied to output `+04..+0C`, the vector to `+10..+18`, the fraction
@@ -226,8 +237,19 @@ Its nonzero-axis arithmetic follows the listing's `div.s 1/delta` followed by
 `mul.s` sequence rather than using a direct divide. `tools/check_segment_box.py`
 executes the local `002B1760` words and compares status plus the `a2` clipped
 point against this helper over 161 deterministic cases; 68 produce entries.
-`geometry_outside_entry` also publishes the selected entering direction, but
-its table and scratch scope remain narrower than a complete runtime call.
+The host `geometry_segment_box` retains ordinary float arithmetic. For
+`geometry_outside_entry`, a finite scalar model aligns the smaller add/sub
+operand with one guard bit, truncates sums and products toward zero and uses
+the host single-precision reciprocal. The instruction checker tests both
+models separately. This does not establish general EE floating-point parity.
+
+`scene-vkdhcpa1` and `scene-eh7dhrq1` pair the slab return at `002ACBB4`
+with the biased descent return at `002ACC44` for receiver `01164930`.
+The original host implementation picked the correct leaf at tick 3464 but
+missed Y and Z in the clipped origin. Both new pairs now reproduce all six
+point/direction words and return `0116D500` and `0116A2C8`, respectively.
+The selector uses half the bias; the walker retains the unbiased origin.
+The fixtures check exact descent cost and rejection one unit short.
 
 `geometry_leaf_entries` is a separate host-only `002ACA90` boundary. It
 decodes the recovered node `+1C` leaf-table pointer, six bounds floats,
@@ -264,6 +286,28 @@ triangle and `+16` is the optional G used by the B/F/G retry.
 boundary; `002ACA90` remains separate.
 
 `tools/check_impact_dispatch.py` checks the query tail and `004728C0`.
+The 2026-12-31 nested evidence adds 216 direct capsule-side cases (108 hits,
+four atomic rejections), a 19-child miss replay and a 19-child replay whose
+third child wins. `scene-ins09h_k` tick 3802 and `scene-jvad8xv6` tick 3599
+verified 0021A980 dispatch, 002B4800 child traversal, 0021A9C8 resume, result
+and 44-byte publication behavior. `scene-vagr4ft9` tick 3546,
+`scene-euo54vu1` tick 3797 and `scene-ofruupi1` tick 3800 supplied the live
+paired/dispatch fixtures. The implementation keeps the sphere proxy and
+synthetic runtime unchanged; no gameplay damage/effect is inferred.
+
+The serial Phase 6 aggregate passed with exit 0, including 31 offline tests.
+The separate headless run passed 5 checks with 0 failures and explicitly skipped
+CMake/CTest (CMake absent) and Android NDK/device validation (NDK unavailable).
+`analysis/pcsx2_scene.py` provides `--pair-consumer` at 0031A814/0031A898.
+The live private Chapter 1 capture `analysis/scene-q25z68gh` reached both PCs.
+`tools/check_pair_consumer.py` executes the local instructions through `0031A894`.
+At query return the previous sample has already been subtracted. The code
+stores `1-hit` in the selected byte, adds it to the channel total, scales by
+`0x3DE38E39` and limits the float change using the selected rate and delta.
+The geometry suite compares `scene_consume_result` on Windows and emulated
+ARM64 against all 136 recorded bytes and 216 generated cases. This caller is
+separate from array-motion impacts.
+
 For stage-2 table `005071C8`, `+110` selects grid mapping at `002C0330`,
 `+10C` returns immediately (`004C2170`) and `+B8` clears manager byte `+10`
 in the return delay slot (`004BEEE0`). Synthetic overrides separately test
@@ -278,10 +322,43 @@ in `scene-2v0qr7ex` exercise clipped entry in a complete query replay.
 The indexed adapter uses the second plane distance and models truncation
 toward zero for plane distances, division and point interpolation. The raw
 vector API retains its original two outputs. Exact live result coverage
-centers on face 2189, including `scene-o8ybhq7a`. The fixture `walk_mesh`
+centers on face 2189, including `scene-o8ybhq7a`. Native `geometry_walk_mesh`
 shares a node/entry budget, tracks previously tested faces across leaves
 and commits only the final hit. It accepts inside or clipped starts, at most 128 entries
 per leaf and a budget of at most 4096. These are host limits.
+`geometry_query_receiver` checks the slot `+58` target, the aligned vertex
+span, the 32-byte face span and the bias before calling that walk. These
+checks assume stable, read-only guest data for the duration of a call.
+`scene_resolve` connects these checks to scheduled motion and direct queries.
+It stages the four lists and narrows the hit limit after each acceptance.
+The host supplies the opaque mesh bytes `+26`, `+29`, `+2A` and `+2B`.
+For `0021A980`, the captured unmasked `002B4800` layout supports centered
+capsule children, bounded to 64. Each child consumes shared budget. Its
+winning pose is applied before the final object transform. The diagnostic
+bridge tests this with a generated record head and the two recorded receiver
+inputs. No manager or receiver side effects are written into the snapshot.
+
+`ClockOverride` models the one-shot `0025FA54` gate before `finish_clock`.
+The caller supplies the scaled delta, accumulated time, busy flag, nominal
+delta and rate. A clear flag uses the ordinary host delta. A consumed flag
+publishes the selected value before clamping.
+
+`runtime_tick_scheduled` replaces only the holder pass. Supply arena addresses,
+zero-based ordinals, the published frame and the post-clamp delta bits.
+`replay_physics` checks the clock, bindings, targets and budget before dispatch
+and rechecks later bindings after callbacks. Repeats are explicit. A zero
+count skips the pass; a null schedule retains the synthetic order. Neither
+the child walk nor grid membership establishes the live schedule.
+
+`tools/capture_body_state.py` uses the private PCSX2 helpers and the reviewed
+2.8.2 Windows debugger layout. It checks stopped, repeated reads before the
+first body store (`003ED3DC`) and after restoring `ra` (`003ED454`). It
+rejects unrecognized register panes. The prior `+1AC` word can contain reused
+storage. `tools/check_body_state.py` replays entry words through the native
+code, reports per-offset differences and rejects missing pairs. The captured
+constructor comparison covers all 432 bytes per body. The separate live
+`003EDD08` comparison below uses the derived table. Timed base integration
+at `003EDE40` still has generated test inputs only.
 
 The targeted local-ISO stop `analysis/scene-svn0iguf/paused.json` confirms the
 `002B1D88` entry blocks at runtime: `a2` is the XYZ delta vector, `a3` is its
@@ -338,6 +415,28 @@ The scheduler that invokes this holder slot during normal play is unconfirmed.
 The lifecycle fixture invokes `002B7030` explicitly after each pad update.
 See `analysis/owner-scheduling-audit.md` for the distinction between that
 holder slot and owner table `0050EA80` slot `+0C` (`0046D958`).
+
+`tools/check_holder_dispatch.py` runs 17 cases over 204 local words. With
+the body slots stubbed, it observes preparation `+28`, timed `+20`, and the
+ready-byte clear before conditional pose publication. Redirecting a body
+in a stub tests reload order; it does not demonstrate a live reassignment.
+
+`tools/check_frame_timing.py` checks the instructions of the one-shot
+override at `0025FA54` and `0025FB2C..0025FBA8` and tests a Python
+translation. An unlocked zero nominal value takes the reciprocal fallback.
+The runtime still receives its delta from the host.
+
+`tools/check_motion_impact.py` checks `00468DF8..00468E58` with stubbed
+services. A nonzero low return byte clears body `+280`, calls `00340EB8`
+with selector 7 and copies 12 point bytes before dispatch through `+20`.
+The guest byte test is specific to this caller. Native query errors remain
+separate from hits. `runtime_bind_impacts` requires a bound scene and valid
+`ImpactServices`. The host supplies a checked allocator, disjoint object
+storage and a single allowed dispatch target. The scheduled hit path reads
+`004F9F98`, allocates with selector 7, writes the point at object `+4` and
+checks the slot through object `+60`. The host must discard provisional
+effects and reinitialize the runtime if a frame fails after partial writes.
+Direct queries never invoke these services. The actual handler remains unknown.
 
 ### Holder construction and membership boundary
 
@@ -585,7 +684,89 @@ activation/deactivation rules and complete frame order remain unresolved;
 `analysis/scheduler-boundary.txt` records the evidence and the deliberately
 unchanged boundary.
 
+The 2027-01-01 closure audit is in
+`analysis/phase3-phase4-closure-audit.md`. It keeps the measured outer-loop
+cadence separate from unknown holder cadence and documents the static
+`002BC1F0` and `004589F8` dispatch boundaries. `tools/check_physics_trace.py`
+validates a bounded, paired debugger trace before it is used for replay. Its
+tests cover the trace contract only. No live
+`002B7030` caller or changing-scene schedule is present, so this evidence does
+not authorize replacing the synthetic default.
+
 ## Body integration and validation
+
+### Independent embedded motion in PCSX2
+
+`py -3 -B tools/check_motion_capture.py analysis/physics-djsmsu7u --stops 39 93 --arm64`
+validates 11 paired chains with a single receiver at object `+130`. It
+checks the PC, both link instructions and delay slots, stack frames, table
+slots, frozen counters, `f12` panes and return registers. The private
+probe snapshots `schedule_motion` immediately before `step_body`, then
+records the input to `0049BB30` and supplies its observed return state.
+All 108 words matched at each of those two entry points and at the final
+wrapper return on Windows and emulated ARM64. Only the maintenance counter
+changed. A model of the diagnostic impulse writes on a separate copy
+changed `+A8/+AC/+B0`. There is no live nonzero force comparison or outer
+clock window in these stops.
+
+`tools/capture_physics.py --play --motion` keeps the holder, body, partial
+and return breakpoints, omits repeated loading bindings and watches the
+derived cap/reset service calls by RA. It reads eight additional words
+for table `00513D10`. The timing trigger uses the previously seen table
+address and counter as a hint only; the physical controller trigger also
+remains available. Validate each new receiver from its own stopped data.
+
+`py -3 -B tools/check_motion_capture.py analysis/physics-isx4h8q1 --arm64`
+uses the `--integrated` adapter. It passes the input body, object parameters,
+seed, time arguments and constraint words. The child output buffer starts
+empty. The adapter runs `schedule_motion` → `step_body` → `step_derived_angular`
+and snapshots all four boundaries. The previous native wrapper output must
+match the next captured producer input before it is reused for a consecutive
+tick on the same body. All four chains matched on Windows and emulated
+ARM64. Separate comparisons covered four first service inputs and eight
+service returns. Only the last two chains lie between consecutive
+`001005C8` boundaries (stops 21–47).
+
+The nonpositive linear count bypasses `0049B6C8`. For positive angular
+counts, `0049C458..0049C58C` uses the angular velocity after the cap,
+adds `dt * omega` to the vector at `+CC` and projects the result with
+`+1BC` for counts 1 and 2. At squared length at most `1e-6`, `003EEB30`
+returns zero and `003EE8E8` skips the virtual callback. The offline
+adapter rejects larger displacements and positive linear counts. Discard
+the working copy on any failure. Ten interpreted cases exercise both
+momentum paths with angular counts −1 through 3, nonzero inputs, a
+speed limit and small angular displacements. The three displacement
+words and all 116 body words matched through `003F0120`.
+
+### Partial steps on the independent entry path
+
+The checked `004566D8` path uses body `*(manager+0xD4) + index*0x380 + 0x1C0`.
+It starts `f21` at `[004F7DF0]` and computes `f20` as
+`[005010D4] * (f21 / [004F7E24])`, with `005010D4` holding `0.016f`.
+While `f20 < f21`, `004567D8` subtracts `f20` from `f21`, two calls to
+`003EED68` update pending force and torque, and `00456924` calls `003EE270`
+with `f12=f20`. The final call at `00456E20` passes the reduced `f21` to
+`003EDD08`. The receiver is independent of the regular grid holder walk.
+
+`step_body_partial` translates `003EE270` for offline base-body replay.
+It saves all six force words, adds the pending vectors and dispatches
+`+24` with the full partial delta. It then restores the six words, clears
+the pending vectors and byte `+108`, and adds the delta to `+1A4`. It leaves
+displacement publication to the final step. `step_body` subtracts `+1A4`
+from its own argument before deciding whether to integrate. Both paths
+reject nonfinite sums; discard the working snapshot after a failed dispatch
+or write. The runtime never inserts partial steps on its own.
+
+`powershell -NoProfile -ExecutionPolicy Bypass -File tools/validate_partial_body.ps1 -Arm64`
+executes the checked entry loop through `00456E28` with two owner calls
+stubbed and an empty contact list. Five synthetic inputs exercise 0, 0, 1,
+1 and 2 partial calls. With partial calls, the final step skips integration
+in these cases, including exact equality at `0.015625f`. Windows and
+emulated ARM64 matched the interpreter on 108 words for each of the four
+partial and five final calls. Each replay starts from its measured synthetic
+entry snapshot. No live timing, contact response or owner behavior is implied.
+
+### Base body
 
 `integrate_body` (`003EDE40`) branches on byte `+1A0`. In the ordinary path
 it adds impulses at `+A8` and time-scaled terms at `+90` to the six momentum
@@ -630,25 +811,33 @@ Host floating-point comparisons do not establish bit accuracy on EE hardware.
 
 ## Derived-body constraint boundary
 
-`step_derived_pre_service` follows the active branch of `0049BB30` through
-`0049C2AC`, reusing the translated `003EE3E0` terms. It intentionally stops
-before the unresolved service calls. The signed counts at `+1C8` and `+1CC`
-select the update applied to the solver deltas:
+`step_derived_pre_service` follows both branches of `0049BB30` through
+`0049C2AC`. With byte `+1A0` set, it uses the translated `003EE3E0`
+solver. With zero it branches to `0049BE80`. The signed counts at
+`+1C8` and `+1CC` select the update in either path:
 
 - non-positive: skip that linear or angular update;
 - one: add the component projected onto the vector at `+1B0` or `+1BC`;
 - two: add the complementary component;
-- three or greater: add the unprojected solver delta.
+- three or greater: add the unprojected delta.
 
-The resulting linear velocity and mass-scaled momentum are written at `+40`
+The solver's linear velocity and mass-scaled momentum are written at `+40`
 and `+28`. The angular velocity is written at `+4C`, and `+34` receives the
-tensor-times-angular-velocity result. `next_service` reports the first
-untranslated target: `003EFD88` when the angular count is positive,
+tensor-times-angular-velocity result. The ordinary path computes
+`impulse + dt * force` before adding the selected delta to momentum.
+It recomputes linear velocity with inverse mass. For angular counts one
+and two it converts the delta through `003EF138`, projects in angular
+velocity space and converts back through `003EF050`. The angular cap
+recomputes angular velocity later. `next_service` reports the first
+target: `003EFD88` when the angular count is positive,
 `003F0048` otherwise when the linear count is positive, and `003F0120` when
 both are inactive. The `5840....` branch words at `0049C2B0` and `0049C2C4`
 are signed branch-likely tests; the differential harness models their
 `BLEZL` behavior.
 
-`tools/validate_derived.ps1` compares one inactive and all sixteen
-linear/angular count pairs, including body output bits and the first service
-boundary, against the address-correct MIPS trace.
+`tools/validate_derived.ps1` executes the checked instructions for every
+pair of counts from −1 to 3 in the ordinary, solver and rotated ordinary
+cases. All 75 matched the native 12 velocity/momentum words and the
+first service target. The negative cases require sign extension on `lw`.
+The former zero-mode fixture skipped instruction execution and could not
+show that even two zero counts reach `003F0120`.

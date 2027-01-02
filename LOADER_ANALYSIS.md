@@ -46,6 +46,25 @@ executing stage 2. Its 32-bit register model is limited to this stub.
   `D1756FECA6C1C4574AFC28B40A718EF68963C40A8B2AD019E880BC8F4ABCFC91`.
   This is a local regression baseline; no independent PS2 RAM capture was used.
 
+## Native loader and stage-2 boundary
+
+`native/loader.c` reads the US ELF via `iso_find` and the bounded `Disc`
+interface. A private 16-byte stack frame, sequential source cursor and
+already-produced output delimit the stub's accesses. The instruction cap
+is 500 million. `tools/boot_test.c` compares all 4,497,384 output bytes
+against the separately generated C# image after 144,359,306 instructions.
+The host checks the reference revision before use. `BootImage` borrows
+the scratch buffer and is published only on a complete return and entry jump.
+
+`prepare_boot_memory` applies the verified initial memory stores and reports
+the first service request at `00100184`. The loop stores **before** comparing
+and increments in the delay slot, so the final quadword starts at `007A26D0`
+and the exclusive end is `007A26E0`. Windows checks that loop independently;
+emulated ARM64 compares the full guest buffer and request against the expected
+layout. The ARM64 comparison starts with the locally recovered image. The
+private host fixture then runs a separate synthetic frame. It supplies no
+guest thread, stack return value or heap service.
+
 ## Static checks of stage 2
 
 The entry clears a word at `0x004F6D00`, then initializes EE integer and

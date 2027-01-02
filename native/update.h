@@ -23,6 +23,8 @@ int grid_destination(const UpdateBus *bus, uint32_t manager, uint32_t object, ui
 int snapshot_transform(const UpdateBus *bus, uint32_t object);
 /* Slot +0x24 receives the float delta's bit pattern as dispatch argument. */
 int step_body(const UpdateBus *bus, uint32_t body, float seconds);
+/* 003EE270: isolated base-body replay only. No runtime scheduling policy. */
+int step_body_partial(const UpdateBus *bus, uint32_t body, float seconds);
 int integrate_body(const UpdateBus *bus, uint32_t body, float seconds);
 /* Checked boundaries for the four recovered derived-body services. They do
    not select scheduling or perform unresolved effect/collision work. */
@@ -30,12 +32,14 @@ int service_angular_cap(const UpdateBus *bus, uint32_t body);
 int service_linear_cap(const UpdateBus *bus, uint32_t body);
 int service_rotation(const UpdateBus *bus, uint32_t body, const float delta[3]);
 int service_reset(const UpdateBus *bus, uint32_t body);
-/* Execute the active derived-body path through velocity/momentum updates, but
-   stop before the first unresolved platform service.  The returned target is
-   one of the recovered EE service addresses, or zero when the body is
-   inactive. */
+/* Both derived-body paths through velocity/momentum updates. Return the
+   first angular cap, linear cap or reset target without executing it. */
 int step_derived_pre_service(const UpdateBus *bus, uint32_t body, float seconds,
                              uint32_t *next_service);
+/* Offline 0049BB30 replay. Reject linear motion and rotations requiring
+   slot +50. Discard the working copy on failure. */
+int step_derived_angular(const UpdateBus *bus, uint32_t body, float seconds,
+                         float displacement[3]);
 int transform_point(const UpdateBus *bus, uint32_t shape, uint32_t matrix, float out[3]);
 int attach_child(const UpdateBus *bus, uint32_t owner, uint32_t node, uint32_t budget);
 int take_record(const UpdateBus *bus, uint32_t manager, uint32_t capacity, uint32_t *record);
@@ -133,6 +137,17 @@ int schedule_motion(const UpdateBus *bus, uint32_t owner, uint32_t *budget, cons
    Start leaf: 0 means outside the root; the segment may still enter it. */
 int geometry_start_leaf(const UpdateBus *bus, uint32_t root, const float point[3],
                         uint32_t *budget, uint32_t *leaf);
+/* Host-only 002B1438 containment boundary. Inclusive bounds are tested on
+   all axes; malformed or non-finite input returns -1. */
+int geometry_box_contains(const UpdateBus *bus, uint32_t node, const float point[3]);
+/* Host-only 002B1D88 exit-point boundary. The unresolved child selector
+   remains an explicit host hook and is not connected to runtime traversal. */
+typedef int (*GeometryChildSelect)(void *state, uint32_t root, const float point[3],
+                                   uint32_t *child);
+int geometry_next_child(const UpdateBus *bus, uint32_t root, uint32_t node,
+                        const float delta[3], const float reciprocal[3],
+                        const float point[3], float nudge, GeometryChildSelect select,
+                        float exit_point[3], uint32_t *child);
 /* 002B1D88: delta, reciprocal delta, origin, bias -> XYZ bits and leaf.
    The traversal budget is consumed on descent even if no leaf is returned. */
 int geometry_advance_leaf(const UpdateBus *bus,uint32_t root,uint32_t current,
@@ -253,6 +268,26 @@ int geometry_mesh_face(const UpdateBus *bus, uint32_t receiver, uint32_t index,
                        const float start[3], const float end[3], float limit,
                        GeometryResult *out);
 
+/* Internal checked mesh query. The caller supplies verified allocation bounds.
+   The request budget pays for descent and every leaf entry (including repeats).
+   Supply separate storage: hit output changes only on 1, optional statistics
+   are published on 0 or 1. Errors may consume budget. */
+typedef struct {
+    uint32_t receiver, faces, vertices, budget;
+    float start[3], end[3], limit, bias;
+} MeshWalk;
+typedef struct {
+    GeometryResult hit;
+    uint32_t index, leaves, tests, duplicates;
+} MeshTrace;
+int geometry_walk_mesh(const UpdateBus *bus, MeshWalk *request, MeshTrace *out,
+                       uint32_t counts[3]); /* leaves, entries, acceptances */
+/* Recorded 002ACA90 layout only. Validate dispatch and packed allocation
+   spans before walking. Request, input vectors and outputs must be disjoint. */
+int geometry_query_receiver(const UpdateBus *bus, uint32_t receiver,
+                            const float start[3], const float end[3], float limit,
+                            uint32_t *budget, MeshTrace *out, uint32_t counts[3]);
+
 /* 002BF168 (manager table slot +0E4). The recovered loop keeps candidate
    enumeration, object-frame conversion, publication and final result
    separate. Unrecovered services are explicit host hooks. */
@@ -278,8 +313,15 @@ typedef struct {
     int (*finish)(void *state, uint32_t manager);
 } SceneQueryHooks;
 int scene_query(const UpdateBus *bus, uint32_t manager, uint32_t mask,
-                const float start[3], const float end[3], uint32_t out,
-                uint32_t *budget, const SceneQueryHooks *hooks);
+                 const float start[3], const float end[3], uint32_t out,
+                 uint32_t *budget, const SceneQueryHooks *hooks);
+/* Opt into the captured finite EE local-coordinate model. The synthetic
+   runtime keeps its original host arithmetic through scene_query. */
+int scene_local_segment(const float pose[12],const float start[3],const float end[3],
+                        float local[6]);
+int scene_query_guest_pose(const UpdateBus *bus, uint32_t manager, uint32_t mask,
+                           const float start[3], const float end[3], uint32_t out,
+                           uint32_t *budget, const SceneQueryHooks *hooks);
 int scene_publish(const UpdateBus *bus, uint32_t out, uint32_t object,
                   const GeometryResult *result);
 /* Stage the full 00472A70 mesh copy on host storage. Source +26 and +29
@@ -287,12 +329,25 @@ int scene_publish(const UpdateBus *bus, uint32_t out, uint32_t object,
 int scene_pack_mesh(uint32_t output[11], uint32_t object, const GeometryResult *hit,
                     uint32_t index, uint16_t source26, uint8_t source29);
 int scene_transform_result(uint32_t output[11], const float pose[12]);
+/* Checked subset of 00292EA0. Unsupported paths return -1; only side
+   hits write out. The caller supplies two centered capsule-local points. */
+int geometry_capsule_side(const float xyz[6],float radius,float height,float limit,
+                          GeometryResult *out);
 
 typedef struct {
     float seconds;
     float reciprocal;
     uint32_t iterations;
 } UpdateClock;
+
+/* Explicit inputs to the 0025FA54 one-shot override, before clock clamping.
+   The ordinary timing path remains host-supplied. */
+typedef struct {
+    uint32_t pending, busy;
+    float nominal, rate, accumulated, scaled, published;
+} ClockOverride;
+/* -1 invalid, 0 ordinary path, 1 consumed. Only 1 changes state. */
+int consume_clock_override(ClockOverride *clock, float scaled);
 
 /* Final stage only. Input delta is already selected/scaled by the caller. */
 int finish_clock(UpdateClock *clock, float minimum, float maximum);

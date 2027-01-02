@@ -25,10 +25,16 @@ if ($cmakeCommand -and !$compilerArg) {
     if ($compilerArg) { $configure += "-DCMAKE_C_COMPILER_ARG1=$compilerArg" }
     & $cmakeCommand.Source @configure
     if ($LASTEXITCODE) { throw 'Host CMake configure failed.' }
-    & $cmakeCommand.Source --build $BuildDir --config Release --target rdr_api_smoke rdr_api_shared_smoke
-    if ($LASTEXITCODE) { throw 'Host public API/shared library build failed.' }
-    & $cmakeCommand.Source --build $BuildDir --config Release --target test
-    if ($LASTEXITCODE) { throw 'Host public API smoke test failed.' }
+    & $cmakeCommand.Source --build $BuildDir --config Release
+    if ($LASTEXITCODE) { throw 'Host public API/shared library/contract build failed.' }
+    $testOutput = & $cmakeCommand.Source --build $BuildDir --config Release --target test 2>&1
+    $testExitCode = $LASTEXITCODE
+    $testText = $testOutput -join "`n"
+    $testOutput | Write-Output
+    if ($testText -match '(?i)No tests were found') {
+        throw 'Host CTest run selected no tests.'
+    }
+    if ($testExitCode) { throw 'Host public API smoke test failed.' }
 } else {
     if (!$cmakeCommand) {
         Write-Output 'CMake not found; using the equivalent direct host compiler smoke path.'
@@ -36,14 +42,17 @@ if ($cmakeCommand -and !$compilerArg) {
         Write-Output 'Zig selected; using the direct host compiler smoke path (CMake host builds use clang).'
     }
     $out = Join-Path $root 'analysis\rdr_api_smoke.exe'
+    $contractOut = Join-Path $root 'analysis\rdr_api_contract.exe'
     $sources = @(
         "$root\native\assets.c", "$root\native\geometry.c", "$root\native\grid.c",
+        "$root\native\ee_memory.c", "$root\native\ee_cpu.c",
         "$root\native\inflate.c", "$root\native\lifecycle.c", "$root\native\pose.c",
         "$root\native\runtime.c", "$root\native\simulation.c", "$root\native\update.c",
-        "$root\native\vector.c", "$root\native\android_api.c",
+        "$root\native\vector.c", "$root\native\scene.c", "$root\native\loader.c", "$root\native\android_api.c",
         "$root\tests\native_api_smoke.c"
     )
-    $librarySources = $sources[0..10]
+    $librarySources = $sources[0..($sources.Length-2)]
+    $contractSources = @($librarySources + "$root\tests\native_api_contract.c")
     $libraryOut = Join-Path $root 'analysis\rdr_android_host.dll'
     if ($compilerArg) {
         & $compiler $compilerArg -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off -shared `
@@ -52,6 +61,9 @@ if ($cmakeCommand -and !$compilerArg) {
         & $compiler $compilerArg -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off `
             "-I$root\native" @sources -o $out
         if ($LASTEXITCODE) { throw 'Direct host public API smoke build failed.' }
+        & $compiler $compilerArg -std=c11 -O2 -DNDEBUG -Wall -Wextra -Werror -ffp-contract=off `
+            "-I$root\native" @contractSources -o $contractOut
+        if ($LASTEXITCODE) { throw 'Direct host public API contract build failed.' }
         $sharedOut = Join-Path $root 'analysis\rdr_api_shared_smoke.exe'
         & $compiler $compilerArg -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off `
             "-I$root\native" "$root\tests\native_api_smoke.c" `
@@ -64,6 +76,9 @@ if ($cmakeCommand -and !$compilerArg) {
         & $compiler -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off `
             "-I$root\native" @sources -o $out
         if ($LASTEXITCODE) { throw 'Direct host public API smoke build failed.' }
+        & $compiler -std=c11 -O2 -DNDEBUG -Wall -Wextra -Werror -ffp-contract=off `
+            "-I$root\native" @contractSources -o $contractOut
+        if ($LASTEXITCODE) { throw 'Direct host public API contract build failed.' }
         $sharedOut = Join-Path $root 'analysis\rdr_api_shared_smoke.exe'
         & $compiler -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off `
             "-I$root\native" "$root\tests\native_api_smoke.c" `
@@ -76,6 +91,8 @@ if ($cmakeCommand -and !$compilerArg) {
     $env:PATH = "$(Split-Path $libraryOut);$env:PATH"
     & $sharedOut
     if ($LASTEXITCODE) { throw 'Shared-library public API smoke test failed.' }
+    & $contractOut
+    if ($LASTEXITCODE) { throw 'Public API contract test failed.' }
 }
 if ($compilerArg) {
     & "$PSScriptRoot\validate_android_api.ps1" -Zig $compiler

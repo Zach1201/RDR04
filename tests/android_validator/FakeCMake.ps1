@@ -26,7 +26,8 @@ if ($isBuild) {
     $artifacts = @(
         @{ Key = 'library'; Name = 'librdr_android.so' },
         @{ Key = 'static'; Name = 'rdr_api_smoke' },
-        @{ Key = 'shared'; Name = 'rdr_api_shared_smoke' }
+        @{ Key = 'shared'; Name = 'rdr_api_shared_smoke' },
+        @{ Key = 'contract'; Name = 'rdr_api_contract' }
     )
     foreach ($artifact in $artifacts) {
         if ($omit -contains $artifact.Key) { continue }

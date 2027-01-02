@@ -9,6 +9,22 @@ static int valid_float(float x) {
     return x >= -FLT_MAX && x <= FLT_MAX;
 }
 
+/* Finite EE scalar add/sub model for clipping and local transforms. Align the
+   smaller operand with one guard bit before truncating the result. */
+static float clip_add(float a,float b) {
+    Scalar large={.f=a}, small={.f=b};
+    unsigned x=(large.u>>23)&255, y=(small.u>>23)&255;
+    if (x==255 || y==255) return face_chop((double)a+b);
+    if (x<y) {
+        large.f=b;
+        small.f=a;
+    }
+    unsigned shift=x>y ? x-y : y-x;
+    if (shift>=25) return large.f;
+    if (shift>1) small.u &= UINT32_MAX << (shift-1);
+    return face_chop((double)large.f+small.f);
+}
+
 /* 002B1D88: advance past one current-box face, then restart at the root. */
 int geometry_advance_leaf(const UpdateBus *bus,uint32_t root,uint32_t current,
                           const float args[10],uint32_t *budget,uint32_t out[4]) {
@@ -128,7 +144,7 @@ int geometry_segment_leaf(const UpdateBus *bus,uint32_t root,const float start[3
     status=geometry_outside_entry(bounds,bounds+3,start,end,&entry);
     if (status!=1) return status;
     for (unsigned i=0;i<3;i++)
-        selector[i]=entry.box.point[i]+entry.direction[i]*(bias*0.5f);
+        selector[i]=clip_add(entry.box.point[i],entry.direction[i]*(bias*0.5f));
     status=descend_leaf(bus,root,selector,budget,leaf,1);
     if (status==1)
         for (unsigned i=0;i<3;i++) origin[i]=entry.box.point[i];
@@ -199,7 +215,7 @@ int geometry_leaf_entries(const UpdateBus *bus, uint32_t node,
 static int segment_box(const float lower[3], const float upper[3],
                        const float start[3], const float end[3],
                        GeometryBoxHit *out, float *direction) {
-    float entry=0.0f, exit=1.0f;
+    float entry=0.0f, exit=1.0f, deltas[3];
     unsigned plane=3;
     if (!lower || !upper || !start || !end || !out) return -1;
     for (unsigned i=0; i<3; ++i) {
@@ -207,7 +223,9 @@ static int segment_box(const float lower[3], const float upper[3],
         if (!valid_float(lower[i]) || !valid_float(upper[i]) ||
             !valid_float(start[i]) || !valid_float(end[i]) ||
             lower[i]>upper[i]) return -1;
-        delta=end[i]-start[i];
+        /* Preserve the ordinary host segment-box API. Only the guest
+           outside-entry adapter requests a plane direction. */
+        deltas[i]=delta=direction ? clip_add(end[i],-start[i]) : end[i]-start[i];
         if (!valid_float(delta)) return -1;
         if (delta==0.0f) {
             if (start[i]<lower[i] || start[i]>upper[i]) return 0;
@@ -216,8 +234,13 @@ static int segment_box(const float lower[3], const float upper[3],
         /* 002B1760 uses div.s 1/delta followed by mul.s for both
            slab endpoints, rather than a direct divide. */
         inverse=1.0f/delta;
-        a=(lower[i]-start[i])*inverse;
-        b=(upper[i]-start[i])*inverse;
+        if (direction) {
+            a=face_chop((double)clip_add(lower[i],-start[i])*inverse);
+            b=face_chop((double)clip_add(upper[i],-start[i])*inverse);
+        } else {
+            a=(lower[i]-start[i])*inverse;
+            b=(upper[i]-start[i])*inverse;
+        }
         if (!valid_float(a) || !valid_float(b)) return -1;
         if (a>b) {
             float swap=a;
@@ -238,7 +261,8 @@ static int segment_box(const float lower[3], const float upper[3],
     if (entry>exit) return 0;
     GeometryBoxHit result={entry,exit,{0,0,0}};
     for (unsigned i=0; i<3; ++i) {
-        result.point[i]=start[i]+(end[i]-start[i])*entry;
+        result.point[i]=direction ? clip_add(start[i],face_chop((double)deltas[i]*entry))
+                                  : start[i]+deltas[i]*entry;
         if (!valid_float(result.point[i])) return -1;
     }
     if (direction) {
@@ -403,6 +427,69 @@ static int scene_span(uint32_t p, uint32_t size) {
     return p && !(p&3) && p <= UINT32_MAX-(size-1);
 }
 
+int geometry_box_contains(const UpdateBus *bus, uint32_t node, const float point[3]) {
+    float box[6];
+    if (!bus || !bus->load || !point || !scene_span(node,32)) return -1;
+    for (unsigned i=0;i<3;i++) if (!valid_float(point[i])) return -1;
+    for (unsigned i=0;i<6;i++) {
+        Scalar word;
+        if (!bus->load(bus->state,node+4*i,4,&word.u) || !valid_float(word.f))
+            return -1;
+        box[i]=word.f;
+    }
+    for (unsigned i=0;i<3;i++) if (box[i]>box[i+3]) return -1;
+    for (unsigned i=0;i<3;i++)
+        if (point[i]<box[i] || box[i+3]<point[i]) return 0;
+    return 1;
+}
+
+int geometry_next_child(const UpdateBus *bus, uint32_t root, uint32_t node,
+                        const float delta[3], const float reciprocal[3],
+                        const float point[3], float nudge, GeometryChildSelect select,
+                        float exit_point[3], uint32_t *child) {
+    float lower[3], upper[3], times[3], staged[3];
+    unsigned axis;
+    if (!bus || !bus->load || !delta || !reciprocal || !point || !select ||
+        !exit_point || !child || !scene_span(node,32) || !scene_span(root,32))
+        return -1;
+    for (unsigned i=0;i<3;i++)
+        if (!valid_float(delta[i]) || !valid_float(reciprocal[i]) ||
+            !valid_float(point[i])) return -1;
+    if (!valid_float(nudge)) return -1;
+    for (unsigned i=0;i<3;i++) {
+        Scalar lo, hi;
+        if (!bus->load(bus->state,node+4*i,4,&lo.u) ||
+            !bus->load(bus->state,node+12+4*i,4,&hi.u) ||
+            !valid_float(lo.f) || !valid_float(hi.f) || lo.f>hi.f)
+            return -1;
+        lower[i]=lo.f;
+        upper[i]=hi.f;
+        if (delta[i]==0.0f) times[i]=2.0f;
+        else times[i]=((delta[i]>0.0f ? upper[i] : lower[i])-point[i])*reciprocal[i];
+        if (!valid_float(times[i])) return -1;
+    }
+    /* Equal minima prefer Y, then Z, then X. */
+    axis=times[2]<times[1] ? 2 : 1;
+    if (times[0]<times[axis]) axis=0;
+    for (unsigned i=0;i<3;i++) {
+        staged[i]=point[i]+times[axis]*delta[i];
+        if (!valid_float(staged[i])) return -1;
+    }
+    staged[axis]=delta[axis]>=0.0f ? staged[axis]+nudge : staged[axis]-nudge;
+    if (!valid_float(staged[axis])) return -1;
+    int inside=geometry_box_contains(bus,root,staged);
+    if (inside<0) return -1;
+    if (!inside) {
+        for (unsigned i=0;i<3;i++) exit_point[i]=staged[i];
+        return 0;
+    }
+    uint32_t selected=0;
+    if (!select(bus->state,root,staged,&selected)) return -1;
+    for (unsigned i=0;i<3;i++) exit_point[i]=staged[i];
+    *child=selected;
+    return 1;
+}
+
 /* 002BF310/330/364: mask, count, then object fetch. The caller charges
    scene_query's candidate budget. At most four selectors are examined. */
 int scene_next_candidate(const UpdateBus *bus, uint32_t manager, uint32_t mask,
@@ -485,6 +572,34 @@ static float scene_local(const float row[3], const float rel[3]) {
     return acc+row[2]*rel[2];
 }
 
+/* 002BF370..002BF518. Model each finite scalar product and accumulation
+   separately. The input is already snapped by the query prologue. */
+int scene_local_segment(const float pose[12],const float start[3],const float end[3],
+                        float local[6]) {
+    if (!pose || !start || !end || !local ||
+        (((uintptr_t)pose|(uintptr_t)start|(uintptr_t)end|(uintptr_t)local)&3)) return -1;
+    for (unsigned i=0;i<12;i++) if (!valid_float(pose[i])) return -1;
+    float staged[6];
+    for (unsigned n=0;n<2;n++) {
+        const float *point=n ? end : start;
+        float relative[3];
+        for (unsigned i=0;i<3;i++) {
+            relative[i]=clip_add(point[i],-pose[9+i]);
+            if (!valid_float(relative[i])) return -1;
+        }
+        for (unsigned i=0;i<3;i++) {
+            const float *row=pose+3*i;
+            float acc=face_chop((double)row[0]*relative[0]);
+            for (unsigned j=1;j<3;j++)
+                acc=clip_add(acc,face_chop((double)row[j]*relative[j]));
+            if (!valid_float(acc)) return -1;
+            staged[3*n+i]=acc;
+        }
+    }
+    for (unsigned i=0;i<6;i++) local[i]=staged[i];
+    return 1;
+}
+
 int scene_publish(const UpdateBus *bus, uint32_t out, uint32_t object,
                   const GeometryResult *result) {
     Scalar fraction, scalar, value[6];
@@ -544,21 +659,103 @@ int scene_transform_result(uint32_t output[11], const float pose[12]) {
             Scalar v={.u=output[base+k]};
             if (!valid_float(v.f)) return -1;
             float product=face_chop((double)v.f*pose[3*k+col]);
-            sum=k ? face_chop((double)sum+product) : product;
+            sum=k ? clip_add(sum,product) : product;
         }
-        staged[i].f=i<3 ? face_chop((double)sum+pose[9+i]) : sum;
+        staged[i].f=i<3 ? clip_add(sum,pose[9+i]) : sum;
         if (!valid_float(staged[i].f)) return -1;
     }
     for (unsigned i=0;i<6;i++) output[1+i]=staged[i].u;
     return 1;
 }
 
-int scene_query(const UpdateBus *bus, uint32_t manager, uint32_t mask,
-                const float start[3], const float end[3], uint32_t out,
-                uint32_t *budget, const SceneQueryHooks *hooks) {
+static float capsule_mul(float a,float b) {
+    return face_chop((double)a*b);
+}
+
+static float capsule_dot(const float a[3],const float b[3]) {
+    return clip_add(clip_add(capsule_mul(a[0],b[0]),capsule_mul(a[1],b[1])),
+                    capsule_mul(a[2],b[2]));
+}
+
+/* 00292EA0, 00293D70, 00293E58 and 002944B0. Only centered, upright
+   capsules with an outside start and finite non-axial segment. Unsupported
+   cap intersections and uncertain branches fail closed. */
+int geometry_capsule_side(const float xyz[6],float radius,float height,float limit,
+                          GeometryResult *out) {
+    const float epsilon=1e-6f;
+    if (!xyz || !out || (((uintptr_t)xyz|(uintptr_t)out)&3) ||
+        !valid_float(radius) || !valid_float(height) || !valid_float(limit) ||
+        radius<=0 || height<=0 || limit<0) return -1;
+    float d[3];
+    for (unsigned i=0;i<3;i++) {
+        d[i]=clip_add(xyz[i+3],-xyz[i]);
+        if (!valid_float(d[i])) return -1;
+    }
+    float half=height*0.5f, r2=capsule_mul(radius,radius);
+    float xz=clip_add(capsule_mul(xyz[0],xyz[0]),capsule_mul(xyz[2],xyz[2]));
+    float a=clip_add(capsule_mul(d[0],d[0]),capsule_mul(d[2],d[2]));
+    if (!valid_float(r2) || !valid_float(xz) || !valid_float(a) ||
+        r2<=0 || half<=0 || a<=epsilon) return -1;
+    if (xz<=r2) {
+        float y=xyz[1]>half ? clip_add(xyz[1],-half) :
+                xyz[1]<-half ? clip_add(xyz[1],half) : 0;
+        float dist=clip_add(xz,capsule_mul(y,y));
+        if (!valid_float(dist)) return -1;
+        if (dist<=r2) return 0;
+        return -1;
+    }
+    float inv=1.0f/__builtin_sqrtf(a);
+    float axis[3]={capsule_mul(-d[2],inv),0,capsule_mul(d[0],inv)};
+    float offset=capsule_dot(axis,xyz);
+    if (!valid_float(offset)) return -1;
+    if (offset>radius || offset< -radius) return 0;
+    float b=clip_add(capsule_mul(xyz[0],d[0]),capsule_mul(xyz[2],d[2]));
+    float disc=clip_add(capsule_mul(b,b),-capsule_mul(a,clip_add(xz,-r2)));
+    if (!valid_float(disc) || disc<=epsilon) return -1;
+    float root=__builtin_sqrtf(disc);
+    float t=capsule_mul(clip_add(-b,-root),1.0f/a);
+    float other=capsule_mul(clip_add(-b,root),1.0f/a);
+    float y=clip_add(xyz[1],capsule_mul(t,d[1]));
+    float y2=clip_add(xyz[1],capsule_mul(other,d[1]));
+    if (!valid_float(y) || !valid_float(y2) || !(t<other)) return -1;
+    if (y>half && y2>half) {
+        /* Both roots above the cylinder: only a negative upper-cap
+           discriminant has a verified outcome here. */
+        float rel[3]={xyz[0],clip_add(xyz[1],-half),xyz[2]};
+        float dot=capsule_dot(rel,d);
+        float cap=clip_add(capsule_mul(dot,dot),-capsule_mul(capsule_dot(d,d),
+                           clip_add(capsule_dot(rel,rel),-r2)));
+        return valid_float(cap) && cap<0 ? 0 : -1;
+    }
+    if (y< -half || y>half || y2< -half || y2>half) return -1;
+    if (t<0 || t>1) return -1;
+    if (t>limit) return 0;
+    GeometryResult hit;
+    float rel[3];
+    for (unsigned i=0;i<3;i++) {
+        hit.point[i]=clip_add(xyz[i],capsule_mul(d[i],t));
+        rel[i]=clip_add(hit.point[i],-xyz[i+3]);
+        if (!valid_float(rel[i])) return -1;
+    }
+    float normal[3]={hit.point[0],0,hit.point[2]};
+    float length2=capsule_dot(normal,normal);
+    if (!valid_float(length2) || length2<=epsilon) return -1;
+    inv=1.0f/__builtin_sqrtf(length2);
+    for (unsigned i=0;i<3;i++) hit.vector[i]=capsule_mul(normal[i],inv);
+    hit.scalar=capsule_dot(rel,hit.vector);
+    if (!valid_float(hit.scalar)) return -1;
+    hit.fraction=t;
+    hit.flag=1;
+    *out=hit;
+    return 1;
+}
+
+static int query_impl(const UpdateBus *bus, uint32_t manager, uint32_t mask,
+                      const float start[3], const float end[3], uint32_t out,
+                      uint32_t *budget, const SceneQueryHooks *hooks, int guest_pose) {
     const uint32_t clears[4]={0x4e,0x3e,0x2c,0x18};
     const Scalar epsilon={0x3727c5acu};
-    float snapped[3], local_start[3], local_end[3];
+    float snapped[3], local[6];
     uint32_t published=0;
     if (!bus || !bus->load || !bus->store_word || !bus->store_small ||
         !hooks || !budget || !start || !end || !hooks->prepare ||
@@ -579,7 +776,7 @@ int scene_query(const UpdateBus *bus, uint32_t manager, uint32_t mask,
     SQ_STORE(out+0x1c,0x40000000u);
     if (!hooks->prepare(bus->state,manager,start,snapped)) return -1;
     for (;;) {
-        float rows[3][3], position[3], limit;
+        float pose[12], limit;
         SceneCandidate candidate={0};
         GeometryResult result={{0,0,0},{0,0,0},0,0,0};
         uint32_t parent,receiver;
@@ -595,25 +792,26 @@ int scene_query(const UpdateBus *bus, uint32_t manager, uint32_t mask,
         if (!scene_span(parent,16)) return -1;
         SQ_READ(parent+12,4,receiver);
         if (!receiver || (receiver&3)) return -1;
-        for (unsigned i=0;i<3;i++)
-            for (unsigned j=0;j<3;j++)
-                SQ_FLOAT(candidate.object+0x10+12*i+4*j,rows[i][j]);
-        for (unsigned i=0;i<3;i++) SQ_FLOAT(candidate.object+0x34+4*i,position[i]);
-        for (unsigned i=0;i<3;i++) {
+        for (unsigned i=0;i<12;i++) SQ_FLOAT(candidate.object+0x10+4*i,pose[i]);
+        if (guest_pose) {
+            if (scene_local_segment(pose,start,snapped,local)!=1) return -1;
+        } else {
             float rel_start[3],rel_end[3];
             for (unsigned j=0;j<3;j++) {
-                rel_start[j]=start[j]-position[j];
-                rel_end[j]=snapped[j]-position[j];
+                rel_start[j]=start[j]-pose[9+j];
+                rel_end[j]=snapped[j]-pose[9+j];
             }
-            local_start[i]=scene_local(rows[i],rel_start);
-            local_end[i]=scene_local(rows[i],rel_end);
-            if (!valid_float(local_start[i]) || !valid_float(local_end[i])) return -1;
+            for (unsigned i=0;i<3;i++) {
+                local[i]=scene_local(pose+3*i,rel_start);
+                local[i+3]=scene_local(pose+3*i,rel_end);
+                if (!valid_float(local[i]) || !valid_float(local[i+3])) return -1;
+            }
         }
         SQ_FLOAT(out+0x1c,limit);
         if (limit<0) return -1;
         result.fraction=limit;
         status=hooks->narrow(bus->state,candidate.object,receiver,
-                             local_start,local_end,limit,&result);
+                             local,local+3,limit,&result);
         if (status<0 || status>1) return -1;
         if (!status) continue;
         if (!valid_float(result.fraction) || result.fraction<0 ||
@@ -626,4 +824,16 @@ int scene_query(const UpdateBus *bus, uint32_t manager, uint32_t mask,
     if (!hooks->finish(bus->state,manager)) return -1;
     SQ_READ(out,4,published);
     return published!=0;
+}
+
+int scene_query(const UpdateBus *bus, uint32_t manager, uint32_t mask,
+                const float start[3], const float end[3], uint32_t out,
+                uint32_t *budget, const SceneQueryHooks *hooks) {
+    return query_impl(bus,manager,mask,start,end,out,budget,hooks,0);
+}
+
+int scene_query_guest_pose(const UpdateBus *bus, uint32_t manager, uint32_t mask,
+                           const float start[3], const float end[3], uint32_t out,
+                           uint32_t *budget, const SceneQueryHooks *hooks) {
+    return query_impl(bus,manager,mask,start,end,out,budget,hooks,1);
 }

@@ -44,7 +44,7 @@ int main(void) {
     StatsGuard guard;
     StatsGuard control_guard;
     unsigned char stats_before[sizeof(RdrFrameStats)];
-    const uint32_t ordinary_impulse[3] = {0, 0, 0};
+    const uint32_t ordinary_impulse[4] = {0, 0, 0, 0};
     const uint32_t bit_pattern_impulse[3] = {
         0x80000000u, /* negative zero */
         0x00000001u, /* smallest positive subnormal */
@@ -55,8 +55,8 @@ int main(void) {
     uint8_t packet4_changed[4] = {0, 0x41, 0xfd, 0xbf};
     uint8_t packet20[20] = {0};
     uint8_t packet21[21] = {0};
-    uint32_t start[3] = {0x3f800000u, 0, 0x40400000u};
-    uint32_t end[3] = {0x40400000u, 0, 0x40400000u};
+    uint32_t start[4] = {0x3f800000u, 0, 0x40400000u, 0};
+    uint32_t end[4] = {0x40400000u, 0, 0x40400000u, 0};
     uint32_t far_start[3] = {0x42c80000u, 0x42c80000u, 0x42c80000u};
     uint32_t far_end[3] = {0x42ca0000u, 0x42c80000u, 0x42c80000u};
     uint32_t hit[4];
@@ -70,6 +70,20 @@ int main(void) {
         RdrRuntime *value;
         uint8_t canary[8];
     } shutdown_guard;
+    union {
+        uint32_t alignment;
+        uint8_t bytes[sizeof(uint32_t) * 4 + 1];
+    } misaligned_words;
+    union {
+        RdrFrameStats alignment;
+        uint8_t bytes[sizeof(RdrFrameStats) + 1];
+    } misaligned_stats;
+    const uint32_t *misaligned_vector =
+        (const uint32_t *)(void *)(misaligned_words.bytes + 1);
+    uint32_t *misaligned_vector_output =
+        (uint32_t *)(void *)(misaligned_words.bytes + 1);
+    RdrFrameStats *misaligned_stats_output =
+        (RdrFrameStats *)(void *)(misaligned_stats.bytes + 1);
 
     packet20[1] = 0x79;
     packet20[2] = 0xfe;
@@ -113,9 +127,23 @@ int main(void) {
     initialize_guard(&guard, 0xa5);
     memcpy(stats_before, &guard.stats, sizeof(guard.stats));
     CHECK(rdr_runtime_step(NULL, 0x3c888889u, packet4, 4, 4,
-          ordinary_impulse, 3, 3, &guard.stats, sizeof(guard)) == -1,
-          "null runtime rejected");
+           ordinary_impulse, 3, 3, &guard.stats, sizeof(guard)) == -1,
+           "null runtime rejected");
     CHECK_STATS_UNCHANGED("null runtime leaves stats output unchanged");
+    CHECK(rdr_runtime_step((RdrRuntime *)(void *)&guard, 0x3c888889u,
+          packet4, 4, 4, ordinary_impulse, 3, 3, &guard.stats,
+          sizeof(guard)) == -1,
+          "foreign non-live handle rejected");
+    CHECK_STATS_UNCHANGED("foreign handle leaves stats output unchanged");
+    CHECK(rdr_runtime_step(runtime, 0x3c888889u, packet4, 4, 4,
+          misaligned_vector, 3, 3, &guard.stats, sizeof(guard)) == -1,
+          "misaligned impulse input rejected");
+    CHECK_STATS_UNCHANGED("misaligned impulse leaves stats output unchanged");
+    CHECK(rdr_runtime_step(runtime, 0x3c888889u, packet4, 4, 4,
+          ordinary_impulse, 3, 3, misaligned_stats_output,
+          sizeof(RdrFrameStats)) == -1,
+          "misaligned stats output rejected");
+    CHECK_STATS_UNCHANGED("misaligned stats leaves prior output unchanged");
 
     CHECK(rdr_runtime_step(runtime, 0x7fc00000u, packet4, 4, 4,
           ordinary_impulse, 3, 3, &guard.stats, sizeof(guard)) == -1,
@@ -143,8 +171,12 @@ int main(void) {
     CHECK_STATS_UNCHANGED("null nonempty packet leaves stats unchanged");
     CHECK(rdr_runtime_step(runtime, 0x3c888889u, packet4, 4, 4,
           ordinary_impulse, 2, 3, &guard.stats, sizeof(guard)) == -1,
-          "wrong impulse count rejected");
-    CHECK_STATS_UNCHANGED("wrong impulse count leaves stats unchanged");
+          "short impulse count rejected");
+    CHECK_STATS_UNCHANGED("short impulse count leaves stats unchanged");
+    CHECK(rdr_runtime_step(runtime, 0x3c888889u, packet4, 4, 4,
+          ordinary_impulse, 4, 4, &guard.stats, sizeof(guard)) == -1,
+          "impulse count above three rejected even with matching capacity");
+    CHECK_STATS_UNCHANGED("oversized impulse count leaves stats unchanged");
     CHECK(rdr_runtime_step(runtime, 0x3c888889u, packet4, 4, 4,
           ordinary_impulse, 3, 2, &guard.stats, sizeof(guard)) == -1,
           "undersized impulse capacity rejected");
@@ -207,6 +239,20 @@ int main(void) {
     /* Query output commits only on a hit, including oversized output capacity. */
     hit[0] = hit[1] = hit[2] = hit[3] = 0xdeadbeefu;
     control_hit[0] = control_hit[1] = control_hit[2] = control_hit[3] = 0xdeadbeefu;
+    CHECK(rdr_runtime_scene_query(NULL, start, 3, end, 3,
+          RDR_QUERY_MAX_BUDGET, hit, 3) == -1,
+          "null query runtime rejected");
+    CHECK(rdr_runtime_scene_query((RdrRuntime *)(void *)&guard, start, 3,
+          end, 3, RDR_QUERY_MAX_BUDGET, hit, 3) == -1,
+          "foreign non-live query handle rejected");
+    CHECK(rdr_runtime_scene_query(query_runtime, start, 4, end, 3,
+          RDR_QUERY_MAX_BUDGET, hit, 3) == -1,
+          "oversized query start count rejected");
+    CHECK(rdr_runtime_scene_query(query_runtime, start, 3, end, 4,
+          RDR_QUERY_MAX_BUDGET, hit, 3) == -1,
+          "oversized query end count rejected");
+    CHECK(memcmp(hit, control_hit, sizeof(hit)) == 0,
+          "invalid handles and vector counts leave hit output unchanged");
     CHECK(rdr_runtime_scene_query(query_runtime, start, 3, end, 3,
           RDR_QUERY_MAX_BUDGET, hit, 4) == 1,
           "maximum traversal budget accepts a bounded hit query");
@@ -262,8 +308,17 @@ int main(void) {
           RDR_QUERY_MAX_BUDGET + 1u, hit, 3) == -1,
           "traversal budget above maximum rejected");
     CHECK(rdr_runtime_scene_query(query_runtime, bad_vector, 3, end, 3,
+           RDR_QUERY_MAX_BUDGET, hit, 3) == -1,
+           "infinite query coordinate rejected");
+    CHECK(rdr_runtime_scene_query(query_runtime, misaligned_vector, 3, end, 3,
           RDR_QUERY_MAX_BUDGET, hit, 3) == -1,
-          "infinite query coordinate rejected");
+          "misaligned query start rejected");
+    CHECK(rdr_runtime_scene_query(query_runtime, start, 3, misaligned_vector, 3,
+          RDR_QUERY_MAX_BUDGET, hit, 3) == -1,
+          "misaligned query end rejected");
+    CHECK(rdr_runtime_scene_query(query_runtime, start, 3, end, 3,
+          RDR_QUERY_MAX_BUDGET, misaligned_vector_output, 3) == -1,
+          "misaligned query output rejected");
     CHECK(hit[0] == 0xdeadbeefu && hit[1] == 0xdeadbeefu &&
           hit[2] == 0xdeadbeefu,
           "rejected query calls leave caller hit output unchanged");

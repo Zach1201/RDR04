@@ -94,8 +94,8 @@ int32_t rdr_runtime_step(RdrRuntime *runtime, uint32_t delta_seconds_bits,
         if (!finite_bits(impulse_bits[i])) return -1;
         impulse[i]=bits_float(impulse_bits[i]);
     }
-    if (!runtime_tick(&node->core,bits_float(delta_seconds_bits),
-                      controller_packet,packet_size,impulse)) return -1;
+    if (runtime_tick(&node->core,bits_float(delta_seconds_bits),
+                     controller_packet,packet_size,impulse)!=1) return -1;
     stats.struct_size=(uint32_t)sizeof(stats);
     stats.frame_count=node->core.clock.iterations;
     stats.controller_current=node->core.controller_current;
@@ -131,7 +131,8 @@ int32_t rdr_runtime_scene_query(RdrRuntime *runtime,
         end[i]=bits_float(end_bits[i]);
     }
     result=runtime_scene_query(&node->core,start,end,traversal_budget,hit);
-    if (result!=1) return result;
+    if (result==0) return 0;
+    if (result!=1) return -1;
     for (unsigned i=0;i<RDR_VECTOR_COMPONENTS;i++) {
         union { float value; uint32_t bits; } word;
         if (!(hit[i]>=-FLT_MAX && hit[i]<=FLT_MAX)) return -1;

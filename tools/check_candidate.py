@@ -30,6 +30,12 @@ def live(invoke, folder, tick, sp, obj, shape, masks, excluded, expected, paired
     if paired:
         before = frame("first-stop.json")
         check({**before, "center": f["center"]} == f, "changed predicate inputs")
+    compare_live_predicate(invoke, f, masks, excluded, expected)
+    print(f"PASS {folder}: live/EE/Windows/emulated ARM64 predicate {expected}, source RA {f['ra']:08X}")
+
+
+def compare_live_predicate(invoke, f, masks, excluded, expected):
+    obj, shape = f["obj"], f["shape"]
     image = (ROOT/"analysis/stage2.bin").read_bytes()
     mem = Memory(image)
     r = [0]*32
@@ -47,10 +53,47 @@ def live(invoke, folder, tick, sp, obj, shape, masks, excluded, expected, paired
     args = (blob.ljust(1156, b"\0"), pack("<4I", obj, excluded, *masks), pack("<6I", *f["segment"]))
     status, buffers = invoke("probe_candidate", *args)
     check(status == expected and tuple(b.raw for b in buffers) == args, "live candidate replay")
-    print(f"PASS {folder}: live/EE/Windows/emulated ARM64 predicate {expected}, source RA {f['ra']:08X}")
+
+
+def source_control(invoke):
+    # Reviewed call/return PCs 002BD988/002BD990, SP 01F7F430, s2=0.
+    # This is the +20 control; its predicate has not yet appended any output.
+    folder = ROOT/"analysis/scene-lv5gax64"
+    if not folder.exists():
+        print("SKIP optional source control scene-lv5gax64")
+        return
+    before, after = (json.loads((folder/name).read_text())
+                     for name in ("first-stop.json", "paused.json"))
+    state = before["values"]
+    check(state == after["values"] and state["manager"] == 0xdcd0b0 and
+          state["counter"] == state["counter_end"] == before["source_control_after"] ==
+          after["source_control_after"] == 7480, "source control clock/manager")
+    e = before["enumeration"]
+    check(e == after["enumeration"] and e["other_heads"] == {"68": {}, "84": {}} and
+          e["size"] == 84 and not any(o["indices"] for o in e["outputs"]),
+          "source control manager snapshot")
+    check(e["groups"][0] == {"row": 2, "entries": [0xffff]*4+[154]} and
+          len(e["sources"]) == 8, "source control group")
+    pool, source = e["pools"]["32"], e["sources"]["32:154"]
+    check(pool["stride"] == 12 and 154 < pool["capacity"] and
+          pool["base"] == source["base"] and
+          pool["base"] + 154*12 == source["addr"] == 0xdcedb8 and
+          source["obj"] == 0x14fc070, "source control s0/a3")
+    # a1=01F7F4A4, a2=01F7F4B0, t0=0, t1=0008100F, t2=FFFFFFFF.
+    query = e["frames"]["01F7F4A0"]
+    obj = source["obj"]
+    data = e["objects"][str(obj)]
+    check(query["mask"] == 15 and data["body"][4:] ==
+          [bits(x) for x in (1,0,0,0,1,0,0,0,1,0,0,0)] and
+          data["header"][3] == 0x11961a0, "source control shape")
+    f = dict(data, obj=obj, holder=data["body"][1], shape=data["header"][3],
+             segment=query["packet"][1:], center=data["local"][:3])
+    compare_live_predicate(invoke, f, (0x8100f, 0xffffffff), 0, 1)
+    print("PASS scene-lv5gax64: +20 source 154, live/EE/Windows/emulated ARM64 predicate 1")
 
 
 def run(invoke):
+    source_control(invoke)
     mem = Memory((ROOT/"analysis/stage2.bin").read_bytes())
     rng = Random(0x2842F0)
     paths = set()

@@ -1,0 +1,62 @@
+name: ISO-free headless validation
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    name: Host C ABI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends clang cmake ninja-build
+
+      - name: Enable MSVC linker environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install Windows build tools
+        if: runner.os == 'Windows'
+        run: |
+          choco install llvm ninja --yes --no-progress
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $env:ProgramFiles 'LLVM\bin')
+        shell: pwsh
+
+      - name: Test headless runner diagnostics
+        run: pwsh -NoLogo -NoProfile -File tests/test_validate_headless.ps1
+        shell: pwsh
+
+      - name: Build and run ISO-free host tests
+        run: >-
+          pwsh -NoLogo -NoProfile -File tools/validate_headless.ps1
+          -HostOnly -Generator Ninja -Compiler clang
+        shell: pwsh
+
+      - name: Optional Android ARM64 cross-build
+        shell: pwsh
+        run: |
+          $ndk = if ($env:ANDROID_NDK_HOME) { $env:ANDROID_NDK_HOME } else { $env:ANDROID_NDK_ROOT }
+          if (!$ndk) {
+            Write-Host '::notice::SKIP Android ARM64 cross-build: ANDROID_NDK_HOME/ANDROID_NDK_ROOT is not configured.'
+            exit 0
+          }
+          $cmake = (Get-Command cmake -ErrorAction Stop).Source
+          $buildDir = Join-Path $env:RUNNER_TEMP 'rdr-android-arm64'
+          & pwsh -NoLogo -NoProfile -File tools/validate_android_arm64.ps1 `
+            -Ndk $ndk -CMake $cmake -BuildDir $buildDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

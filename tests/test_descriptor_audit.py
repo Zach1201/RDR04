@@ -27,6 +27,18 @@ def group(index, row, values=None):
 
 
 class DescriptorAuditTests(unittest.TestCase):
+    def test_required_observations_distinguish_missing_groups_from_empty_heads(self):
+        with tempfile.TemporaryDirectory() as directory, patch("builtins.print"):
+            path = Path(directory) / "descriptor_heads.jsonl"
+            args = ["--require-observed", str(path)]
+            self.assertEqual(descriptor_audit.main(args), 2)
+            for records in ([], [snapshot([])]):
+                self.write_jsonl(path, records)
+                self.assertEqual(descriptor_audit.main(args), 2)
+                self.assertEqual(descriptor_audit.main([str(path)]), 0)
+            self.write_jsonl(path, [snapshot([group(0, 0)])])
+            self.assertEqual(descriptor_audit.main(args), 0)
+
     def write_jsonl(self, path, records):
         path.write_text("".join(json.dumps(record) + "\n" for record in records),
                         encoding="utf-8")

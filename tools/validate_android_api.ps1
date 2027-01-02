@@ -9,9 +9,10 @@ if (!(Test-Path $Zig)) {
 $root = (Resolve-Path "$PSScriptRoot\..").Path
 $sources = @(
     "$root\native\assets.c", "$root\native\geometry.c", "$root\native\grid.c",
+    "$root\native\ee_memory.c", "$root\native\ee_cpu.c",
     "$root\native\inflate.c", "$root\native\lifecycle.c", "$root\native\pose.c",
     "$root\native\runtime.c", "$root\native\simulation.c", "$root\native\update.c",
-    "$root\native\vector.c", "$root\native\android_api.c"
+    "$root\native\vector.c", "$root\native\scene.c", "$root\native\loader.c", "$root\native\android_api.c"
 )
 & $Zig cc -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off `
     -target aarch64-linux-android -ffreestanding -fPIC -fno-stack-protector `

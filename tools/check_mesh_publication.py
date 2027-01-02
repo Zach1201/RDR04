@@ -4,7 +4,7 @@ from struct import pack, unpack
 
 from check_joined_ee import Fixture, sparse_blob
 import check_joined_ee
-from check_segment_box import ROOT, check
+from check_segment_box import ROOT, bits, check
 
 
 def replay(invoke, folder, tick, duplicate_leaf):
@@ -60,6 +60,123 @@ def replay(invoke, folder, tick, duplicate_leaf):
           f"{trace[12]} duplicates; 44 live caller bytes matched before post-processing")
 
 
+def synthetic_transforms(invoke, live):
+    """Synthetic geometry; reuse only the reviewed dispatch and traversal bias."""
+    m,heads,pool=0x900000,0xa00000,0xb00000
+    objects=(0xc00100,0xc00200)
+    shapes=(0xe00100,0xe00200)
+    root,table,vertices=0xf00000,0xf00100,0xf00200
+    faces=vertices+48
+    mem=Fixture()
+    dispatch=live.read(0x10e78b0,4)
+    mem.words(dispatch+0x58,[live.read(dispatch+0x58,4)])
+    mem.words(0x4f7ee0,[live.read(0x4f7ee0,4)])
+    # Outside the one-cell grid, row 2 has a two-element list in pool +32.
+    mem.words(m+0x84,[0x5071c8])
+    mem.words(m+0xc8,[0,0,bits(1),bits(1),0,4,heads])
+    for offset in (0x2a,0x3c,0x4c,0x16):
+        mem.write(m+offset,2,128)
+    mem.words(m+32,[pool])
+    mem.write(m+18,2,3)
+    mem.words(heads+20,[0xffffffff,0xffffffff,1])
+    bounds=list(map(bits,(-8,-8,-8,8,8,8)))
+    mem.words(root,bounds+[0,table])
+    mem.words(table,bounds+[1 | (1<<16)])
+    mem.words(vertices,list(map(bits,(-3,0,3,5,0,3,-3,0,-5))))
+    mem.words(faces+32,[0,bits(1),0,0,1<<16,2,0,0])
+    for i,(obj,shape) in enumerate(zip(objects,shapes)):
+        holder=0xd00100+256*i
+        mem.words(pool+12*(i+1),[2 if not i else 65535,0,obj])
+        mem.words(obj,[0,holder,0,0])
+        mem.words(holder,[0,0,0,shape,16,32,0,0])
+        mem.words(shape,[dispatch])
+        mem.words(shape+32,[0,0,0,0,0,0,bits(8),0])
+        mem.words(shape+0x4c,[3,2])
+        mem.words(shape+0x68,[vertices,faces,faces+64])
+        mem.words(shape+0x7c,[root])
+
+    start,end=(10,20,30),(14,24,32)
+    sentinel=b"\xcd"*960
+    packet=pack("<6I6f3I",m,0,16,32,1,9,*start,*end,3,0xabcd,0x67)+b"\xa5"*44
+    # Local +Y planes face world -X and -Y respectively. Place both
+    # intersections at local (1/2,0,-1/2), strictly inside the triangle.
+    bases=((0,0,1,-1,0,0,0,-1,0),(1,0,0,0,-1,0,0,0,-1))
+    for winner in (0,1):
+        fractions=(0.25,0.75) if winner==0 else (0.75,0.25)
+        expected=list(unpack("<240I",sentinel))
+        # Two visits, two descents, two face tests and three enumerations.
+        expected[:5]=[objects[winner],bits(0.25),2,1+winner,0]
+        for i,t in enumerate(fractions):
+            x,y,z=(a+t*(b-a) for a,b in zip(start,end))
+            origin=(x,y-0.5,z-0.5) if i==0 else (x-0.5,y,z-0.5)
+            mem.words(objects[i]+16,list(map(bits,bases[i]+origin)))
+
+            def local(point):
+                dx,dy,dz=(a-b for a,b in zip(point,origin))
+                return (dz,-dx,-dy) if i==0 else (dx,-dy,-dz)
+
+            notice=(0,i) if i<=winner else (0xffffffff,)*2
+            limit=fractions[0] if i else 2
+            expected[5+11*i:16+11*i]=[objects[i],shapes[i],bits(limit),
+                *map(bits,local(start)+local(end)),*notice]
+            expected[192+3*i:195+3*i]=[1,1,int(i<=winner)]
+        normal=(-1,0,0) if winner==0 else (0,-1,0)
+        expected[181:192]=[objects[winner],*map(bits,(11,21,30.5,*normal,0.25,3)),
+                           0xabcd0001,0xa5a56701]
+        blob=sparse_blob(mem)
+        status,data=invoke("probe_full_scene",packet,sentinel,blob)
+        actual=unpack("<240I",data[1].raw)
+        check(status==1 and [v.raw for v in data]==[packet,pack("<240I",*expected),blob],
+              f"synthetic transform {winner=} {status=} differences "
+              f"{[(k,a,b) for k,(a,b) in enumerate(zip(actual,expected)) if a!=b][:12]}")
+        # Exhaust the final enumeration after publication, then independently
+        # corrupt the second object's rotation and translation.
+        for label,address in (("budget",None),("basis",objects[1]+16),("origin",objects[1]+60)):
+            request=packet
+            if address is None:
+                request=packet[:20]+pack("<I",8)+packet[24:]
+            else:
+                old=mem.read(address,4)
+                mem.words(address,[0x7fc00000])
+            args=[request,sentinel,sparse_blob(mem)]
+            if address is not None:
+                mem.words(address,[old])
+            status,data=invoke("probe_full_scene",*args)
+            check(status==-1 and [v.raw for v in data]==args,
+                  f"synthetic transform {winner=} {label} atomic failure")
+    print("PASS synthetic connected mesh: two rotated and translated winners, "
+          "retention, replacement and six atomic failures")
+
+    # Keep one synthetic empty mesh and substitute the two recorded poses.
+    # The actual 0021A980 receiver must still be rejected by the mesh adapter.
+    mem.write(pool+12,2,65535)
+    mem.words(m+0xc8,[0x40004000,0x40004000])
+    mem.words(shapes[0]+0x38,[bits(512)])
+    bounds=list(map(bits,(-512,)*3+(512,)*3))
+    mem.words(root,bounds+[0,table])
+    mem.words(table,bounds+[0])
+    for folder in ("scene-vagr4ft9","scene-euo54vu1"):
+        frame=json.loads((ROOT/"analysis"/folder/"first-stop.json").read_text())["transformed"]
+        mem.words(objects[0]+16,frame["body"][4:])
+        query=pack("<12I",m,0,16,32,1,16,*frame["world"][1:])
+        request=query+pack("<3I",3,0,0)+b"\xa5"*44
+        blob=sparse_blob(mem)
+        status,data=invoke("probe_full_scene",request,sentinel,blob)
+        out=unpack("<240I",data[1].raw)
+        check(status==0 and out[2:4]==(1,0) and out[192:195]==(1,0,0) and
+              list(out[8:14])==frame["local"][1:],"connected guest pose")
+        status,data=invoke("probe_bus_scene",query+pack("<I",0),sentinel[:724],blob)
+        host=unpack("<181I",data[1].raw)
+        check(status==0 and host[2]==1 and host[8:14]!=out[8:14],"host pose control")
+        mem.words(shapes[0],[frame["table"]])
+        mem.words(frame["table"]+0x58,[frame["method"]])
+        args=[request,sentinel,sparse_blob(mem)]
+        status,data=invoke("probe_full_scene",*args)
+        check(status==-1 and [v.raw for v in data]==args,"unverified receiver accepted")
+        mem.words(shapes[0],[dispatch])
+    print("PASS two recorded poses with synthetic empty mesh, host controls and wrapper rejection")
+
+
 def full(invoke):
     """Nine reviewed debugger stops. Use the first result scratch for opaque fields."""
     folder=ROOT/"analysis/scene-2v0qr7ex"
@@ -113,6 +230,7 @@ def full(invoke):
                 counts=out[192+3*i:195+3*i]
                 check(counts==delta,f"candidate {i} {counts=} {delta=}")
         check(list(out[181:192])==final["caller_result"],f"full query payload {out[181:192]}")
+        synthetic_transforms(invoke,mem)
         # Damage the last receiver only after the earlier candidates have published.
         receiver=out[5+11*(len(candidates)-1)+1]
         vbase=mem.read(receiver+0x68,4)

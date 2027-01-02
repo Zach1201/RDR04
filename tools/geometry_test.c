@@ -1,5 +1,21 @@
-#include "../native/update.h"
+#include "../native/scene.h"
 #include <float.h>
+
+#ifdef _WIN32
+__declspec(dllexport)
+#endif
+int probe_clock(ClockOverride *clock,const float *scaled) {
+    return consume_clock_override(clock,*scaled);
+}
+
+#ifdef _WIN32
+__declspec(dllexport)
+#endif
+int probe_consumer(uint32_t state[34],const uint32_t args[4]) {
+    union { uint32_t u; float f; } dt={args[3]};
+    if (args[2]>1) return 0;
+    return scene_consume_result(state,args[0],args[1],(int)args[2],dt.f);
+}
 
 /* Fixture layout: at most 32 sparse rows of address plus eight guest words.
    The same bridge can replay paused leaf paths without bundling guest data. */
@@ -30,6 +46,25 @@ int probe_leaf(Nodes *nodes, const float *point, uint32_t *budget, uint32_t *lea
     return geometry_start_leaf(&bus,nodes->rows[0][0],point,budget,leaf);
 }
 
+#ifdef _WIN32
+__declspec(dllexport)
+#endif
+int probe_segment_leaf(Nodes *nodes,const float *packet,uint32_t *budget,uint32_t *out) {
+    UpdateBus bus={.state=nodes,.load=load};
+    float point[3];
+    uint32_t leaf;
+    int status=geometry_segment_leaf(&bus,nodes->rows[0][0],packet,packet+3,
+                                     packet[6],budget,&leaf,point);
+    if (status==1) {
+        for (unsigned i=0;i<3;i++) {
+            union {float f; uint32_t u;} value={point[i]};
+            out[i]=value.u;
+        }
+        out[3]=leaf;
+    }
+    return status;
+}
+
 static int traversal_finite(float x) {
     return x >= -FLT_MAX && x <= FLT_MAX;
 }
@@ -47,65 +82,14 @@ static int valid_rows(const Nodes *nodes) {
     return 1;
 }
 
-static float dot3(const float *a, const float *b) {
-    return (a[0]*b[0]+a[1]*b[1])+a[2]*b[2];
-}
-
-/* 002842F0 takes the squared radius in f12. Keep the guest comparison order. */
-static int candidate_overlap(const float *center, const float *segment, float r2) {
-    float v[3], d[3];
-    if (!traversal_finite(r2)) return -1;
-    for (unsigned i=0; i<3; ++i) {
-        v[i]=segment[i]-center[i];
-        d[i]=segment[i+3]-segment[i];
-        if (!traversal_finite(v[i]) || !traversal_finite(d[i])) return -1;
-    }
-    float projection=dot3(v,d);
-    if (!traversal_finite(projection)) return -1;
-    if (projection<0) {
-        float length2=dot3(d,d);
-        if (!traversal_finite(length2)) return -1;
-        if (length2<=-projection) {
-            for (unsigned i=0; i<3; ++i) v[i]=segment[i+3]-center[i];
-        } else {
-            float lhs=dot3(v,v)*length2-projection*projection;
-            float rhs=r2*length2;
-            if (!traversal_finite(lhs) || !traversal_finite(rhs)) return -1;
-            return lhs<=rhs;
-        }
-    }
-    float distance2=dot3(v,v);
-    return traversal_finite(distance2) ? distance2<=r2 : -1;
-}
-
-/* Test-only 002BCA40. Guest addresses: object, excluded object, two masks. */
 #ifdef _WIN32
 __declspec(dllexport)
 #endif
-int probe_candidate(Nodes *nodes, const uint32_t *args, const float *segment);
-
-static int candidate(const UpdateBus *bus, const uint32_t *args, const float *segment) {
-    uint32_t object=args[0], holder, shape, flags;
-    if (object==args[1]) return 0;
-    if (!object || object>UINT32_MAX-63 || (object&15) ||
-        !bus->load(bus->state,object+4,4,&holder) || !holder || holder>UINT32_MAX-23 ||
-        !bus->load(bus->state,holder+16,4,&flags)) return -1;
-    if (!((flags & args[2]) >> 4)) return 0;
-    if (!bus->load(bus->state,holder+20,4,&flags)) return -1;
-    if (!((flags & args[3]) >> 4)) return 0;
-    if (!bus->load(bus->state,holder+12,4,&shape) || !shape || shape>UINT32_MAX-59) return -1;
-    float center[3];
-    union { uint32_t u; float f; } radius;
-    if (!transform_point(bus,shape,object+16,center) ||
-        !bus->load(bus->state,shape+56,4,&radius.u)) return -1;
-    return candidate_overlap(center,segment,radius.f*radius.f);
-}
-
 int probe_candidate(Nodes *nodes, const uint32_t *args, const float *segment) {
     if (!nodes || !args || !segment || (((uintptr_t)nodes | (uintptr_t)args |
         (uintptr_t)segment) & 3) || !valid_rows(nodes)) return -1;
     UpdateBus bus={.state=nodes,.load=load};
-    return candidate(&bus,args,segment);
+    return scene_accept_object(&bus,args,segment);
 }
 
 /* 002ACE90..B8. The result is the retained hit flag at exit. A continuing
@@ -574,51 +558,11 @@ int probe_joined(const ListInput *in, uint16_t *out, const ListGeometry *geometr
     return collect_lists(in,geometry,out);
 }
 
-typedef struct {
-    int16_t bounds[4];
-    float scale, margin, segment[6];
-} GroupInput;
-
-/* 001440E0 corrects truncation for negative non-integers. */
-static int group_floor(float v, int32_t *out) {
-    if (!(v>=-2147483648.0f && v<2147483648.0f)) return 0;
-    int32_t n=(int32_t)v;
-    *out=n-(v<(float)n);
-    return 1;
-}
-
-/* 002C0330. Return the number of row IDs, or -1 without publishing. */
 #ifdef _WIN32
 __declspec(dllexport)
 #endif
-int probe_groups(const GroupInput *in, uint32_t *out) {
-    if (!in || !out || (((uintptr_t)in|(uintptr_t)out)&3) ||
-        !traversal_finite(in->scale) || in->scale<=0 ||
-        !traversal_finite(in->margin) || in->margin<0) return -1;
-    int32_t lo[2], hi[2];
-    uint32_t size[2];
-    for (unsigned i=0; i<2; ++i) {
-        int32_t a=in->bounds[2*i], b=in->bounds[2*i+1];
-        if (b<a) return -1;
-        size[i]=(uint32_t)(b-a+1);
-        float u=in->segment[2*i], v=in->segment[2*i+3];
-        if (!traversal_finite(u) || !traversal_finite(v)) return -1;
-        if (!group_floor(((u<v ? u : v)-in->margin)*in->scale,&lo[i]) ||
-            !group_floor(((u>v ? u : v)+in->margin)*in->scale,&hi[i])) return -1;
-        if (lo[i]<a) lo[i]=a;
-        if (hi[i]>b) hi[i]=b;
-    }
-    if ((uint64_t)size[0]*size[1]+3>UINT16_MAX) return -1;
-    int32_t x0=in->bounds[0], z0=in->bounds[2];
-    unsigned n=1;
-    out[0]=2;
-    if (lo[1]>hi[1]) return 1;
-    for (int32_t x=lo[0]; x<=hi[0]; ++x)
-        for (int32_t z=lo[1]; z<=hi[1]; ++z) {
-            out[n++]=3+(uint32_t)(x-x0)*size[1]+(uint32_t)(z-z0);
-            if (n==75) return 75;
-        }
-    return (int)n;
+int probe_groups(const SceneGrid *in, uint32_t *out) {
+    return scene_grid_groups(in,out);
 }
 
 /* Sparse EE snapshot: ascending aligned words with one validity bit per byte.
@@ -631,7 +575,7 @@ typedef struct {
 typedef struct {
     const Sparse *ram;
     uint32_t rows[75], table, size, args[4], capacity[4];
-    GroupInput grid;
+    SceneGrid grid;
     uint16_t counts[4], indices[4][128];
 } Snapshot;
 
@@ -692,99 +636,6 @@ int probe_mesh_face(const MeshProbe *p, GeometryResult *out, const Sparse *ram) 
     return selected_face(&bus,p,out);
 }
 
-typedef struct {
-    uint32_t receiver, faces, vertices, budget;
-    float start[3], end[3], limit, bias;
-} MeshWalk;
-
-typedef struct {
-    GeometryResult hit;
-    uint32_t index, leaves, tests, duplicates;
-} MeshTrace;
-
-/* A known leaf has no children. Inclusion is separate from the descent budget. */
-static int leaf_contains(const UpdateBus *bus,uint32_t leaf,const float point[3]) {
-    uint32_t one=1,found;
-    return geometry_start_leaf(bus,leaf,point,&one,&found);
-}
-
-/* 002ACA90. Model the cleared +80 visit bitmap privately.
-   The caller supplies allocation bounds and bias. Never mutate the snapshot. */
-static int walk_mesh(const UpdateBus *bus,MeshWalk *p,MeshTrace *out,uint32_t *counts) {
-    uint32_t root,leaf,previous=0;
-    if (!p->receiver || (p->receiver&3) || p->receiver>0x2000000-128 ||
-        !p->faces || p->faces>65536 || !p->vertices || p->vertices>65536 ||
-        !p->budget || p->budget>4096 || !traversal_finite(p->bias) ||
-        !traversal_finite(p->limit) || p->limit<0 ||
-        !bus->load(bus->state,p->receiver+0x7c,4,&root)) return -1;
-    float walk[10];
-    for (unsigned i=0;i<3;i++) {
-        walk[i]=p->end[i]-p->start[i];
-        if (!traversal_finite(walk[i])) return -1;
-        walk[3+i]=walk[i]==0 ? 0 : 1.0f/walk[i];
-        walk[6+i]=p->start[i];
-    }
-    walk[9]=p->bias;
-    int start_status=geometry_segment_leaf(bus,root,p->start,p->end,p->bias,
-                                            &p->budget,&leaf,walk+6);
-    if (start_status!=1) return start_status;
-    volatile uint8_t seen[8192];
-    for (unsigned i=0;i<(p->faces+7)/8;i++) seen[i]=0;
-    MeshTrace trace;
-    trace.index=UINT32_MAX;
-    trace.leaves=trace.tests=trace.duplicates=0;
-    float limit=p->limit;
-    for (;;) {
-        uint16_t ids[128],count=0;
-        int local_hit=0;
-        ++trace.leaves;
-        if (counts) ++counts[0];
-        if (geometry_leaf_entries(bus,leaf,p->start,p->end,ids,128,&count)<0 ||
-            count>p->budget) return -1;
-        p->budget-=count;
-        if (counts) counts[1]+=count;
-        for (unsigned i=0;i<count;i++) {
-            unsigned id=ids[i],mask=1u<<(id&7);
-            if (id>=p->faces) return -1;
-            unsigned old=seen[id>>3];
-            seen[id>>3]=(uint8_t)(old|mask);
-            if (old&mask) {
-                ++trace.duplicates;
-                if (trace.index==id && limit<=1) local_hit=1;
-                continue;
-            }
-            ++trace.tests;
-            int hit=geometry_mesh_face(bus,p->receiver,id,p->faces,p->vertices,
-                                       p->start,p->end,limit,&trace.hit);
-            if (hit<0) return -1;
-            if (hit) {
-                if (counts) ++counts[2];
-                trace.index=id;
-                limit=trace.hit.fraction;
-                local_hit=1;
-            }
-        }
-        if (local_hit) {
-            int inside=leaf_contains(bus,leaf,trace.hit.point);
-            if (inside<0) return -1;
-            if (inside) break;
-        }
-        int end=leaf_contains(bus,leaf,p->end);
-        if (end<0) return -1;
-        if (end) break;
-        uint32_t next[4];
-        int moved=geometry_advance_leaf(bus,root,leaf,walk,&p->budget,next);
-        if (moved<0) return -1;
-        if (!moved) break;
-        if (next[3]==leaf || next[3]==previous) return 0;
-        previous=leaf;
-        leaf=next[3];
-    }
-    if (trace.index==UINT32_MAX) return 0;
-    *out=trace;
-    return 1;
-}
-
 #ifdef _WIN32
 __declspec(dllexport)
 #endif
@@ -794,7 +645,7 @@ int probe_mesh_walk(const MeshWalk *p,MeshTrace *out,const Sparse *ram) {
     s.ram=ram;
     UpdateBus bus={.state=&s,.load=snapshot_load};
     MeshWalk request=*p;
-    return walk_mesh(&bus,&request,out,0);
+    return geometry_walk_mesh(&bus,&request,out,0);
 }
 
 typedef struct {
@@ -842,7 +693,7 @@ static int snapshot_predicate(void *state, uint32_t m, uint32_t object) {
     (void)m;
     UpdateBus bus={.state=s,.load=snapshot_load};
     s->args[0]=object;
-    return candidate(&bus,s->args,s->grid.segment);
+    return scene_accept_object(&bus,s->args,s->grid.segment);
 }
 
 static int snapshot_post(void *state, uint32_t m, uint32_t object, uint32_t slot, uint16_t index) {
@@ -925,7 +776,6 @@ typedef struct {
     SceneCursor cursor;
     UpdateBus bus;
     uint32_t request[12], budget, resets, output[11], hit_mode;
-    uint32_t face_index, source26, source29;
     uint32_t counts[TRACE_MAX][3];
     uint32_t calls, notifications, trace[TRACE_MAX][11];
 } QueryFixture;
@@ -990,38 +840,18 @@ static int query_narrow(void *state,uint32_t obj,uint32_t receiver,const float *
     }
     row[9]=row[10]=UINT32_MAX;
     if (!q->hit_mode) return 0;
-    if (q->hit_mode>=2) {
+    if (q->hit_mode==2) {
+        MeshTrace trace;
+        uint32_t *counts=q->counts[q->calls-1];
         MeshWalk p={.receiver=receiver,.faces=1,.vertices=3,.budget=q->budget,
                     .limit=limit,.bias=0.125f};
-        if (q->hit_mode==3) {
-            uint32_t table,method,vbase,fbase,after;
-            if (receiver>0x2000000-144 ||
-                !snapshot_load(&q->source,receiver,4,&table) || table>0x2000000-92 ||
-                !snapshot_load(&q->source,table+0x58,4,&method) || method!=0x2aca90 ||
-                !snapshot_load(&q->source,receiver+0x4c,4,&p.vertices) ||
-                !snapshot_load(&q->source,receiver+0x50,4,&p.faces) ||
-                !snapshot_load(&q->source,receiver+0x68,4,&vbase) ||
-                !snapshot_load(&q->source,receiver+0x6c,4,&fbase) ||
-                !snapshot_load(&q->source,receiver+0x70,4,&after) ||
-                !vbase || (vbase&3) || after>0x2000000 ||
-                (((uint64_t)vbase+12ull*p.vertices+15)&~15ull)!=fbase ||
-                (uint64_t)fbase+32ull*p.faces!=after ||
-                !snapshot_load(&q->source,0x4f7ee0,4,&x.u)) return -1;
-            p.bias=x.f;
-        }
         for (unsigned i=0;i<3;i++) {
             p.start[i]=start[i];
             p.end[i]=end[i];
         }
-        MeshTrace trace;
-        uint32_t *counts=q->counts[q->calls-1];
-        counts[0]=counts[1]=counts[2]=0;
-        int status=walk_mesh(&q->bus,&p,&trace,counts);
+        int status=geometry_walk_mesh(&q->bus,&p,&trace,counts);
         q->budget=p.budget;
-        if (status==1) {
-            *result=trace.hit;
-            q->face_index=trace.index;
-        }
+        if (status==1) *result=trace.hit;
         return status;
     }
     float t=q->calls==1 ? 0.75f : q->calls==2 ? 0.25f : 0.5f;
@@ -1032,9 +862,6 @@ static int query_narrow(void *state,uint32_t obj,uint32_t receiver,const float *
 
 static int query_publish(void *state,uint32_t addr,uint32_t obj,const GeometryResult *result) {
     QueryFixture *q=state;
-    if (q->hit_mode==3)
-        return addr==OUTPUT_ADDR && scene_pack_mesh(q->output,obj,result,q->face_index,
-                                                    q->source26,q->source29)==1;
     return scene_publish(&q->bus,addr,obj,result);
 }
 
@@ -1050,19 +877,31 @@ static int query_notify(void *state,uint32_t manager,uint32_t list,uint32_t inde
 
 static int query_post(void *state,uint32_t addr,uint32_t obj) {
     QueryFixture *q=state;
-    if (addr!=OUTPUT_ADDR || obj!=q->output[0] || !q->notifications) return 0;
-    if (q->hit_mode!=3) return 1;
-    float pose[12];
-    for (unsigned i=0;i<12;i++) {
-        union {float f; uint32_t u;} word;
-        if (!snapshot_load(&q->source,obj+16+4*i,4,&word.u)) return 0;
-        pose[i]=word.f;
-    }
-    return scene_transform_result(q->output,pose)==1;
+    return addr==OUTPUT_ADDR && obj==q->output[0] && q->notifications;
 }
 
 static int query_finish(void *state,uint32_t m) {
     return m==((QueryFixture *)state)->request[0];
+}
+
+static void record_visit(void *state,const SceneCandidate *candidate,uint32_t receiver,
+                         const float local[6],float limit,const uint32_t counts[3],int accepted) {
+    QueryFixture *q=state;
+    unsigned n=q->calls++;
+    if (n>=TRACE_MAX) return;
+    uint32_t *row=q->trace[n];
+    row[0]=candidate->object;
+    row[1]=receiver;
+    union {float f; uint32_t u;} x={limit};
+    row[2]=x.u;
+    for (unsigned i=0;i<6;i++) {
+        x.f=local[i];
+        row[3+i]=x.u;
+    }
+    row[9]=accepted ? candidate->list : UINT32_MAX;
+    row[10]=accepted ? candidate->index : UINT32_MAX;
+    q->notifications+=accepted;
+    for (unsigned j=0;j<3;j++) q->counts[n][j]=counts[j];
 }
 
 static int bus_scene(const uint32_t *request,uint32_t *out,const Sparse *ram,int full) {
@@ -1074,8 +913,11 @@ static int bus_scene(const uint32_t *request,uint32_t *out,const Sparse *ram,int
     q.resets=q.calls=q.notifications=0;
     q.hit_mode=request[12];
     if (full) {
-        if (request[13]>65535 || request[14]>255) return -1;
-        q.source26=request[13]; q.source29=request[14];
+        if (request[13]>65535 || request[14]>255 || ram->count>4095) return -1;
+        for (unsigned i=0;i<ram->count;i++)
+            if ((ram->cell[i].address&3) || ram->cell[i].address>=0x2000000 ||
+                (i && ram->cell[i].address<=ram->cell[i-1].address) ||
+                !ram->cell[i].valid || ram->cell[i].valid>15) return -1;
         for (unsigned i=0;i<11;i++) q.output[i]=request[15+i];
     }
     q.budget=request[5];
@@ -1098,7 +940,19 @@ static int bus_scene(const uint32_t *request,uint32_t *out,const Sparse *ram,int
     h.notify=query_notify;
     h.post=query_post;
     h.finish=query_finish;
-    int status=scene_query(&q.bus,request[0],request[4],segment,segment+3,OUTPUT_ADDR,&q.budget,&h);
+    int status;
+    if (full) {
+        SceneSource s={.bus={.state=&q.source,.load=snapshot_load},
+                       .manager=request[0],.exclude=request[1],.flags={request[2],request[3]},
+                       .mask=request[4],.source26=request[13],.source29=request[14],
+                       .caller2a=request[25]>>16};
+        status=scene_resolve(&s,segment,segment+3,&q.budget,q.output,record_visit,&q);
+        if (q.calls>TRACE_MAX) return -1;
+        if (status!=1) for (unsigned i=0;i<11;i++)
+            if (q.output[i]!=request[15+i]) return -2;
+    } else
+        status=scene_query(&q.bus,request[0],request[4],segment,segment+3,
+                           OUTPUT_ADDR,&q.budget,&h);
     if (status<0) return -1;
     out[0]=q.output[0]; out[1]=q.output[7]; out[2]=q.calls;
     out[3]=q.notifications; out[4]=q.budget;
@@ -1117,6 +971,106 @@ __declspec(dllexport)
 #endif
 int probe_bus_scene(const uint32_t *request,uint32_t *out,const Sparse *ram) {
     return bus_scene(request,out,ram,0);
+}
+
+#ifdef _WIN32
+__declspec(dllexport)
+#endif
+int probe_local_segment(const float pose[12],const float xyz[6],float local[6]) {
+    return scene_local_segment(pose,xyz,xyz+3,local);
+}
+
+#ifdef _WIN32
+__declspec(dllexport)
+#endif
+int probe_capsule_side(const float args[9],GeometryResult *out) {
+    return geometry_capsule_side(args,args[6],args[7],args[8],out);
+}
+
+/* Fixture only: follow the two recorded receiver tables, reject overrides,
+   masks and offset children. Do not write to the snapshot. */
+#ifdef _WIN32
+__declspec(dllexport)
+#endif
+int probe_nested(const uint32_t request[9],uint32_t output[11],const Sparse *ram) {
+    if (!request || !output || !ram || ram->count>2047 || request[1]>64) return -1;
+    for (unsigned i=0;i<ram->count;i++)
+        if ((ram->cell[i].address&3) || ram->cell[i].address>=0x2000000 ||
+            (i && ram->cell[i].address<=ram->cell[i-1].address) ||
+            !ram->cell[i].valid || ram->cell[i].valid>15) return -1;
+    Snapshot s;
+    s.ram=ram;
+    uint32_t obj=request[0],holder,outer,source,nested,array,count,table,v;
+    union {uint32_t u; float f;} word;
+    float world[6],local[6],pose[12],child_pose[12],segment[6],limit;
+    uint32_t staged[11],winner=UINT32_MAX;
+#define N_READ(base,off,dst) do { \
+    if (!(base) || (base)>0x2000000u-4-(off) || \
+        !snapshot_load(&s,(base)+(off),4,&(dst))) return -1; \
+} while (0)
+#define N_EXPECT(base,off,want) do { N_READ(base,off,v); if (v!=(want)) return -1; } while (0)
+    N_READ(obj,4,holder);
+    N_READ(holder,12,outer);
+    N_EXPECT(outer,0,0x504ad8);
+    N_EXPECT(0x504ad8u,0x58,0x21a980);
+    N_READ(outer,0x50,source);
+    N_EXPECT(source,0x14,0);
+    N_READ(outer,0x5c,nested);
+    N_EXPECT(nested,0,0x507360);
+    N_EXPECT(0x507360u,0x58,0x2b4800);
+    N_EXPECT(nested,0x58,0);
+    N_READ(nested,0x50,count);
+    N_READ(nested,0x54,array);
+    if (count>64 || count>request[1]) return -1;
+    for (unsigned i=0;i<12;i++) {
+        N_READ(obj,16+4*i,word.u);
+        pose[i]=word.f;
+    }
+    for (unsigned i=0;i<6;i++) {
+        word.u=request[3+i];
+        world[i]=word.f;
+    }
+    if (scene_local_segment(pose,world,world+3,local)!=1) return -1;
+    word.u=request[2];
+    limit=word.f;
+    if (!traversal_finite(limit) || limit<0) return -1;
+    for (unsigned i=0;i<11;i++) staged[i]=output[i];
+    for (unsigned i=0;i<count;i++) {
+        uint32_t child;
+        N_READ(array,4*i,child);
+        N_READ(child,0,table);
+        if (table!=0x506b00) return -1;
+        N_EXPECT(table,0x58,0x292ea0);
+        N_READ(child,4,v);
+        if (v&0xff0000) return -1;
+        for (unsigned j=0;j<12;j++) {
+            N_READ(outer,0x100+48*i+4*j,word.u);
+            child_pose[j]=word.f;
+        }
+        if (scene_local_segment(child_pose,local,local+3,segment)!=1) return -1;
+        N_READ(child,0x4c,word.u);
+        float radius=word.f;
+        N_READ(child,0x50,word.u);
+        GeometryResult hit;
+        int status=geometry_capsule_side(segment,radius,word.f,limit,&hit);
+        if (status<0) return -1;
+        if (status) {
+            if (scene_pack_mesh(staged,obj,&hit,2,2,(uint8_t)i)!=1) return -1;
+            limit=hit.fraction;
+            winner=i;
+        }
+    }
+    if (winner==UINT32_MAX) return 0;
+    for (unsigned i=0;i<12;i++) {
+        N_READ(outer,0x100+48*winner+4*i,word.u);
+        child_pose[i]=word.f;
+    }
+#undef N_EXPECT
+#undef N_READ
+    if (scene_transform_result(staged,child_pose)!=1 ||
+        scene_transform_result(staged,pose)!=1) return -1;
+    for (unsigned i=0;i<11;i++) output[i]=staged[i];
+    return 1;
 }
 
 #ifdef _WIN32
