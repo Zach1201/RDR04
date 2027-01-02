@@ -36,7 +36,7 @@ analysis/build outputs to commits.
   serialized calls and caller-provided buffers with valid storage and capacity.
   See [`ANDROID_RUNTIME.md`](ANDROID_RUNTIME.md) for API details and limitations.
 - Local validation: serial Phase 6 passed with 98 Python tests; the ISO-free
-  suite passed 7/7 checks, the latest Windows CTest run passed 9/9 tests,
+  suite passed 7/7 checks, the latest default Windows CTest run passed 13/13 tests,
   the local NDK ARM64 cross-build
   passed, Android validator offline tests passed 16/16, and launcher offline
   tests passed 14/14. These checks do not establish a playable startup.
@@ -97,6 +97,13 @@ output directory can be supplied with `-CMake`, `-CTest`, `-Compiler`,
 `-Generator`, and `-BuildDir`; `CC` is used as the compiler fallback. Missing
 required tools and failed configure/build/test steps return nonzero with a
 specific diagnostic. Android checks are skipped in host-only mode.
+
+The four [Z.ai EE suites](ZAI_EE_VALIDATION_REPORT.md) cover 787 synthetic
+scenarios and 43,259 checks. Default expectations record the current runtime,
+including known discrepancies. For a diagnostic comparison, configure a
+separate host build with `-DZAI_EE_STRICT=ON`. The integer and control-flow
+suites currently report 30 and 6 mismatches respectively. See the
+[CPU audit](ZAI_EE_CPU_AUDIT.md) before interpreting these as hardware results.
 
 GitHub Actions runs this host suite on Windows and Ubuntu. Its optional Android
 cross-build runs only when `ANDROID_NDK_HOME` or `ANDROID_NDK_ROOT` is configured;

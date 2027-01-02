@@ -9,6 +9,14 @@ stage-2 path through the verified startup adapters, then stop fail-closed at
 unsupported syscall 64. Neither provides a playable startup. A bound
 read-only scene can drive scheduled motion.
 
+## Z.ai EE test integration — 2027-01-02
+
+The [Windows integration review](ZAI_EE_VALIDATION_REPORT.md) covers four new
+host-only suites. All 13 default Windows CTests passed, including 787 new
+scenarios. Optional strict expectations exposed 36 mismatches across two
+suites. Register transfers, delay-slot handling and NaN conversion remain
+open findings. This update leaves production code and the startup stop unchanged.
+
 ## PCSX2 syscall-64 reference capture — 2027-01-02
 
 The required real PCSX2 capture is complete in
